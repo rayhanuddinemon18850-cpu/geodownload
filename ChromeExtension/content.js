@@ -1,0 +1,319 @@
+// GeoDownload floating "Download this video" button over HTML5 video.
+// Original code, classic light-gray desktop style: small button at the
+// video's top-right, click expands a quality list. Shadow DOM so page
+// CSS cannot restyle it. Follows the hovered video when there is one
+// (Facebook feed / watch / reels have many), else the largest visible
+// video. SPA-aware: a URL change brings back a closed panel.
+(function () {
+  "use strict";
+
+  var MIN_W = 140, MIN_H = 80; // Facebook feed/reel videos can be small
+  var QUALITIES = [
+    { value: "Best",  label: "Best quality" },
+    { value: "1080p", label: "1080p" },
+    { value: "720p",  label: "720p" },
+    { value: "480p",  label: "480p" },
+    { value: "Audio", label: "Audio MP3", sep: true }
+  ];
+
+  var host = null, shadow = null;
+  var wrap = null, bar = null, mainBtn = null, menu = null;
+  var miniBtn = null, statusEl = null;
+  var state = "open"; // open | minimized | closed
+  var expanded = false;
+  var statusTimer = null;
+  var lastUrl = location.href;
+  var currentVideo = null;   // video the button is attached to
+  var pointer = null;        // last {x, y} in client coords, or null
+  var placeQueued = false;
+  var scanTimer = null;
+  var lastMove = Date.now(); // show only a few seconds after mouse move
+
+  // ---------- build (once; rebuilt if the page removes it) ----------
+  function build() {
+    if (host && host.isConnected) return;
+    host = document.createElement("div");
+    host.id = "geodownload-panel-host";
+    host.style.cssText =
+      "position:fixed;z-index:2147483647;display:none;left:0;top:0;" +
+      "margin:0;padding:0;border:0;background:transparent;";
+    shadow = host.attachShadow({ mode: "open" });
+    shadow.innerHTML =
+      "<style>" +
+      ":host{all:initial}" +
+      "*{box-sizing:border-box}" +
+      ".wrap{position:relative;display:inline-block;opacity:.94;filter:drop-shadow(0 2px 6px rgba(0,0,0,.35));" +
+      "font:11px Tahoma,'Segoe UI',Verdana,sans-serif;color:#111;" +
+      "-webkit-user-select:none;user-select:none}" +
+      ".bar{display:flex;align-items:stretch;gap:2px}" +
+      "button{font:11px Tahoma,'Segoe UI',Verdana,sans-serif;color:#111;" +
+      "background:linear-gradient(#ffffff,#ececec 45%,#dddddd);" +
+      "border:1px solid #7a7a7a;border-radius:3px;cursor:pointer;" +
+      "box-shadow:inset 1px 1px 0 #ffffff,inset -1px -1px 0 #c4c4c4," +
+      "2px 2px 4px rgba(0,0,0,.35);padding:0}" +
+      "button:hover{background:linear-gradient(#ffffff,#f4f4f4 45%,#e6e6e6);" +
+      "border-color:#4a4a4a}" +
+      "button:active{background:#dcdcdc;" +
+      "box-shadow:inset 1px 1px 2px rgba(0,0,0,.25)}" +
+      ".main{display:flex;align-items:center;gap:5px;height:22px;" +
+      "padding:0 8px;white-space:nowrap}" +
+      ".dl-arrow{font-size:11px;line-height:1;color:#1c5fb8;font-weight:bold}" +
+      ".caret{width:0;height:0;border-left:4px solid transparent;" +
+      "border-right:4px solid transparent;border-top:5px solid #333;" +
+      "margin-left:1px}" +
+      ".ctl{width:18px;height:22px;font-size:11px;line-height:1;" +
+      "display:flex;align-items:center;justify-content:center}" +
+      ".menu{position:absolute;right:0;top:24px;min-width:150px;" +
+      "background:#f7f7f7;border:1px solid #7a7a7a;border-radius:2px;" +
+      "box-shadow:3px 3px 6px rgba(0,0,0,.35),inset 1px 1px 0 #ffffff;" +
+      "padding:2px;display:none}" +
+      ".menu.open{display:block}" +
+      ".item{display:block;width:100%;text-align:left;background:transparent;" +
+      "border:1px solid transparent;border-radius:0;box-shadow:none;" +
+      "padding:4px 18px 4px 22px;white-space:nowrap}" +
+      ".item:hover{background:#316ac5;color:#fff;border-color:#316ac5}" +
+      ".item:active{background:#25579f;color:#fff;box-shadow:none}" +
+      ".sep{height:0;border-top:1px solid #c8c8c8;" +
+      "border-bottom:1px solid #ffffff;margin:2px 1px}" +
+      ".status{position:absolute;right:0;top:24px;white-space:nowrap;" +
+      "background:#ffffe1;border:1px solid #7a7a7a;border-radius:2px;" +
+      "box-shadow:2px 2px 4px rgba(0,0,0,.3);padding:4px 8px;display:none}" +
+      ".mini{height:22px;padding:0 7px;display:none;align-items:center;" +
+      "gap:3px;white-space:nowrap}" +
+      "</style>" +
+      "<div class='wrap' id='wrap'>" +
+      "  <div class='bar' id='bar'>" +
+      "    <button class='main' id='mainBtn' title='Download this video with GeoDownload'>" +
+      "      <span class='dl-arrow'>&#8595;</span><span>Download this video</span>" +
+      "      <span class='caret'></span></button>" +
+      "    <button class='ctl' id='minBtn' title='Minimize'>&#8211;</button>" +
+      "    <button class='ctl' id='closeBtn' title='Close'>&#215;</button>" +
+      "  </div>" +
+      "  <button class='mini' id='miniBtn' title='GeoDownload: download this video'>" +
+      "    <span class='dl-arrow'>&#8595;</span><span>GeoDownload</span></button>" +
+      "  <div class='menu' id='menu'></div>" +
+      "  <div class='status' id='status'></div>" +
+      "</div>";
+    (document.fullscreenElement || document.documentElement).appendChild(host);
+
+    wrap = shadow.getElementById("wrap");
+    bar = shadow.getElementById("bar");
+    mainBtn = shadow.getElementById("mainBtn");
+    menu = shadow.getElementById("menu");
+    miniBtn = shadow.getElementById("miniBtn");
+    statusEl = shadow.getElementById("status");
+
+    QUALITIES.forEach(function (q) {
+      if (q.sep) {
+        var sep = document.createElement("div");
+        sep.className = "sep";
+        menu.appendChild(sep);
+      }
+      var item = document.createElement("button");
+      item.className = "item";
+      item.textContent = q.label;
+      item.addEventListener("click", function (e) {
+        e.preventDefault(); e.stopPropagation();
+        send(q.value);
+      });
+      menu.appendChild(item);
+    });
+
+    mainBtn.addEventListener("click", function (e) {
+      e.preventDefault(); e.stopPropagation();
+      expanded = !expanded;
+      menu.className = expanded ? "menu open" : "menu";
+      if (expanded) hideStatus();
+    });
+    shadow.getElementById("minBtn").addEventListener("click", function (e) {
+      e.preventDefault(); e.stopPropagation();
+      state = "minimized"; expanded = false; place();
+    });
+    shadow.getElementById("closeBtn").addEventListener("click", function (e) {
+      e.preventDefault(); e.stopPropagation();
+      state = "closed"; expanded = false; place();
+    });
+    miniBtn.addEventListener("click", function (e) {
+      e.preventDefault(); e.stopPropagation();
+      state = "open"; place();
+    });
+
+    // Keep clicks on the panel from reaching the page (play/pause
+    // toggles, Facebook overlay handlers). Bubble phase on the host:
+    // the shadow buttons above have already handled the event by then.
+    // (Capture-phase stopPropagation here would swallow our own clicks.)
+    ["click", "mousedown", "mouseup", "dblclick", "contextmenu"].forEach(
+      function (ev) {
+        host.addEventListener(ev, function (e) { e.stopPropagation(); });
+      });
+  }
+
+  // ---------- sending ----------
+  function downloadUrl() {
+    var hostName = location.hostname.toLowerCase();
+    var streaming = /(^|\.)(youtube\.com|youtu\.be|facebook\.com|fb\.watch|instagram\.com|tiktok\.com|twitter\.com|x\.com)$/
+      .test(hostName);
+    if (streaming) return location.href;
+    var src = currentVideo && (currentVideo.currentSrc || currentVideo.src);
+    if (src && /^https?:\/\//i.test(src) && src.indexOf(".m3u8") === -1) return src;
+    return location.href;
+  }
+
+  function showStatus(text, ms) {
+    statusEl.textContent = text;
+    statusEl.style.display = "block";
+    clearTimeout(statusTimer);
+    statusTimer = setTimeout(hideStatus, ms || 2500);
+  }
+  function hideStatus() {
+    if (statusEl) statusEl.style.display = "none";
+    clearTimeout(statusTimer);
+  }
+
+  function send(quality) {
+    expanded = false;
+    menu.className = "menu";
+    try { chrome.storage.local.set({ quality: quality }); } catch (e) {}
+    showStatus("Sending to GeoDownload...", 6000);
+    try {
+      chrome.runtime.sendMessage(
+        { type: "send", url: downloadUrl(), quality: quality },
+        function (res) {
+          if (chrome.runtime.lastError || !res || !res.ok) {
+            showStatus("Failed - is GeoDownload running?", 3500);
+          } else {
+            showStatus("Added to GeoDownload", 2500);
+          }
+        });
+    } catch (e) {
+      showStatus("Failed - is GeoDownload running?", 3500);
+    }
+  }
+
+  // ---------- picking the video ----------
+  // Visible part of a rect inside the viewport.
+  function visibleArea(r) {
+    var w = Math.min(r.right, innerWidth) - Math.max(r.left, 0);
+    var h = Math.min(r.bottom, innerHeight) - Math.max(r.top, 0);
+    return w > 0 && h > 0 ? w * h : 0;
+  }
+
+  function pickVideo() {
+    var videos = document.querySelectorAll("video");
+    var hovered = null, hoveredArea = Infinity;
+    var largest = null, largestRect = null, largestArea = 0;
+    var locked = expanded || (statusEl && statusEl.style.display === "block");
+    for (var i = 0; i < videos.length; i++) {
+      var v = videos[i];
+      var r = v.getBoundingClientRect();
+      if (r.width < MIN_W || r.height < MIN_H) continue;
+      var vis = visibleArea(r);
+      if (!vis) continue;
+      if (vis > largestArea) { largest = v; largestRect = r; largestArea = vis; }
+      // Hovered = pointer inside the video's box. Coordinate test, not
+      // event target: Facebook/YouTube put overlay divs over the video,
+      // so the pointer is rarely "on" the <video> element itself.
+      // Smallest containing video wins (most specific, e.g. a reel or
+      // preview sitting over a larger background video).
+      if (pointer && pointer.x >= r.left && pointer.x <= r.right &&
+          pointer.y >= r.top && pointer.y <= r.bottom) {
+        var area = r.width * r.height;
+        if (area < hoveredArea) { hovered = v; hoveredArea = area; }
+      }
+    }
+    // While the quality list / status is up, stay on the same video so
+    // the list does not jump to another feed video under the pointer.
+    if (locked && currentVideo && currentVideo.isConnected) {
+      var cr = currentVideo.getBoundingClientRect();
+      if (cr.width >= MIN_W && cr.height >= MIN_H && visibleArea(cr)) {
+        return { video: currentVideo, rect: cr };
+      }
+    }
+    var chosen = hovered || largest;
+    if (!chosen) return null;
+    return { video: chosen, rect: chosen.getBoundingClientRect() };
+  }
+
+  // ---------- placement ----------
+  function place() {
+    // SPA navigation (YouTube/Facebook): new URL -> panel comes back,
+    // even if it was closed on the previous page/video.
+    if (location.href !== lastUrl) {
+      lastUrl = location.href;
+      state = "open";
+      expanded = false;
+      currentVideo = null; lastMove = Date.now();
+      if (menu) menu.className = "menu";
+      hideStatus();
+    }
+    build();
+    // Fullscreen: the host must live inside the fullscreen element or
+    // the browser will not paint it over the video.
+    var parent = document.fullscreenElement || document.documentElement;
+    if (host.parentNode !== parent) parent.appendChild(host);
+
+    if (state === "closed") { host.style.display = "none"; return; }
+    if (!expanded && Date.now()-lastMove > 4000) { host.style.display = "none"; return; }
+    var picked = pickVideo();
+    if (!picked) { host.style.display = "none"; currentVideo = null; return; }
+    currentVideo = picked.video;
+    var r = picked.rect;
+
+    bar.style.display = state === "open" ? "flex" : "none";
+    miniBtn.style.display = state === "minimized" ? "flex" : "none";
+    if (state !== "open") { expanded = false; menu.className = "menu"; }
+    host.style.display = "block";
+
+    var w = wrap.offsetWidth || 190;
+    var x = Math.min(Math.max(4, r.right - w - 8),
+                     Math.max(4, innerWidth - w - 4));
+    var y = Math.min(Math.max(4, r.top + 8),
+                     Math.max(4, innerHeight - 30));
+    host.style.left = Math.round(x) + "px";
+    host.style.top = Math.round(y) + "px";
+  }
+
+  function queuePlace() {
+    if (placeQueued) return;
+    placeQueued = true;
+    requestAnimationFrame(function () { placeQueued = false; place(); });
+  }
+
+  // ---------- triggers: frequent re-scan, Facebook lazy-loads videos ----------
+  setInterval(place, 400);
+  addEventListener("scroll", queuePlace, true); // capture: inner scrollers too
+  addEventListener("resize", queuePlace);
+  addEventListener("popstate", queuePlace);
+  addEventListener("hashchange", queuePlace);
+  document.addEventListener("yt-navigate-finish", queuePlace);
+  document.addEventListener("fullscreenchange", queuePlace);
+  document.addEventListener("mousemove", function (e) {
+    pointer = { x: e.clientX, y: e.clientY }; lastMove = Date.now();
+    queuePlace();
+  }, { passive: true, capture: true });
+  document.addEventListener("mouseout", function (e) {
+    if (!e.relatedTarget) pointer = null; // pointer left the window
+  }, true);
+  // Clicking anywhere outside the panel closes the quality list.
+  document.addEventListener("mousedown", function (e) {
+    if (expanded && e.target !== host) {
+      expanded = false;
+      if (menu) menu.className = "menu";
+    }
+  }, true);
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && expanded) {
+      expanded = false;
+      if (menu) menu.className = "menu";
+    }
+  }, true);
+  // New <video> elements appearing (feed scroll, reels, SPA swaps).
+  try {
+    new MutationObserver(function () {
+      if (scanTimer) return;
+      scanTimer = setTimeout(function () { scanTimer = null; place(); }, 250);
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  } catch (e) {}
+
+  place();
+})();
