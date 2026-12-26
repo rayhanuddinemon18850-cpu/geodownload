@@ -1,0 +1,8 @@
+*.exe
+*.zip
+*.ini
+*.part
+*.gstate
+tools/
+bin/
+obj/
