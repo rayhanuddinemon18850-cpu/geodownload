@@ -52,6 +52,7 @@ for Windows test. ❌ = cannot be done / not done, with reason.
       is obsolete/unsupported by modern servers, cannot be fully done
 - [x] Proxy and SOCKS (proxy host/port; SOCKS via system proxy setting)
 - [x] Site logins saved in Windows Credential Manager (never in ini)
+- [x] Gmail account login/register (Firebase, same project as Multi Account Manager); download list + settings sync, no passwords/cookies synced
 - [x] Antivirus scan after download (Windows Defender, optional)
 - [x] ZIP preview, open file or folder
 - [x] Temporary folder, keep server file date

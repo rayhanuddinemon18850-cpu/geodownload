@@ -36,9 +36,14 @@ the app, which lists them with yt-dlp (144p up to the highest, plus
 **Audio only (MP3)**); if the app is not running it shows a standard
 144p–2160p ladder instead. Picking one sends the page URL and quality
 to GeoDownload, which downloads with yt-dlp and merges the separate
-video+audio streams with FFmpeg (keep `yt-dlp.exe` and `ffmpeg.exe`
-beside `GeoDownload.exe`). Only the button itself takes clicks —
+video+audio streams with FFmpeg (yt-dlp and FFmpeg are bundled in GeoDownload-Windows.zip, or auto-downloaded on first video download). Only the button itself takes clicks —
 player controls underneath stay usable.
+
+When a download is captured from the browser (auto-catch, right-click,
+floating video button or popup), GeoDownload first shows a
+**Download File Info** dialog — file name, category, save folder and
+size when known — with **Start Download**, **Download Later** (added
+paused to the queue) and **Cancel**. Nothing starts until you choose.
 
 Hide the button any time: the **×** hides it on that page, the quality
 menu has **Hide button on this site** / **Hide button everywhere**, and
@@ -98,9 +103,11 @@ Link hotkeys in the browser:
 
 ## YouTube / Facebook videos
 
-Video downloads use [yt-dlp](https://github.com/yt-dlp/yt-dlp/releases).
-Download `yt-dlp.exe` and put it next to `GeoDownload.exe`. For best
-quality / MP3, also put `ffmpeg.exe` next to it.
+Video downloads use yt-dlp + FFmpeg. Nothing to install manually:
+GeoDownload-Windows.zip bundles both, and the plain exe auto-downloads
+them from the official GitHub releases on the first video download
+(with a progress bar) into %AppData%\GeoDownload\tools. For best
+quality and MP3 conversion use the bundled/auto-downloaded ffmpeg.
 Only download videos you own or have permission to download.
 
 ## Build from source
@@ -164,3 +171,23 @@ GeoDownload can act as a Chrome/Edge Native Messaging host
    (Edge: `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.geodownload.host`)
    and set its `(Default)` value to the manifest file's full path.
 4. Restart the browser.
+
+## Account sync (Gmail login)
+
+**Account → Log in / Register** lets you create an account or log in with a
+Gmail address only (temp mail is rejected; `googlemail.com`, dots and `+tags`
+count as the same mailbox). The same Firebase project as Multi Account
+Manager is used. When logged in, your download list and a few settings
+(speed limit, segments, theme, scheduler, auto-catch extensions, hidden
+columns) sync to your own Firestore document
+(`users/{your-uid}/geodownload/state`), so another PC logged in with the
+same Gmail gets the same list. Sync runs on start, about 10 seconds after
+the list changes, and any time via **Account → Sync Now**.
+
+Passwords, cookies, proxy/site logins and browser sessions are **never**
+synced. Your Firebase password is never stored; only a refresh token is
+kept, encrypted with Windows DPAPI in
+`%AppData%\GeoDownload\firebase-auth.bin`. Registering sends a verification
+email — check the Spam folder if it does not arrive. **Forgot password?**
+in the login dialog sends a reset email. Log out any time from the Account
+menu; the app then works local-only again.
