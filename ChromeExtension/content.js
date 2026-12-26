@@ -8,13 +8,48 @@
   "use strict";
 
   var MIN_W = 140, MIN_H = 80; // Facebook feed/reel videos can be small
+  // Fallback ladder, used until/unless the app returns the real
+  // yt-dlp format list for this video (see loadFormats).
   var QUALITIES = [
-    { value: "Best",  label: "Best quality" },
+    { value: "Best",  label: "Best quality (highest)" },
+    { value: "2160p", label: "2160p" },
+    { value: "1440p", label: "1440p" },
     { value: "1080p", label: "1080p" },
     { value: "720p",  label: "720p" },
     { value: "480p",  label: "480p" },
-    { value: "Audio", label: "Audio MP3", sep: true }
+    { value: "360p",  label: "360p" },
+    { value: "240p",  label: "240p" },
+    { value: "144p",  label: "144p" },
+    { value: "Audio", label: "Audio only (MP3)", sep: true }
   ];
+  var buttonEnabled = true;   // popup toggle: videoButton
+  var hiddenSites = [];       // hostnames hidden via menu/popup
+  var formatsCache = {};      // downloadUrl -> quality list from app
+  var formatsLoading = false;
+  try {
+    chrome.storage.local.get({ videoButton: true, hiddenSites: [] },
+      function (v) {
+        buttonEnabled = v.videoButton !== false;
+        hiddenSites = Array.isArray(v.hiddenSites) ? v.hiddenSites : [];
+        place();
+      });
+    chrome.storage.onChanged.addListener(function (changes, area) {
+      if (area !== "local") return;
+      if (changes.videoButton)
+        buttonEnabled = changes.videoButton.newValue !== false;
+      if (changes.hiddenSites)
+        hiddenSites = Array.isArray(changes.hiddenSites.newValue)
+          ? changes.hiddenSites.newValue : [];
+      if (changes.videoButton || changes.hiddenSites) place();
+    });
+  } catch (e) {}
+  function siteHidden() {
+    var h = location.hostname.toLowerCase();
+    return hiddenSites.some(function (d) {
+      d = String(d).toLowerCase();
+      return h === d || h.endsWith("." + d);
+    });
+  }
 
   var host = null, shadow = null;
   var wrap = null, bar = null, mainBtn = null, menu = null;
@@ -70,7 +105,9 @@
       "background:#f7f7f7;border:1px solid #7a7a7a;border-radius:2px;" +
       "box-shadow:3px 3px 6px rgba(0,0,0,.35),inset 1px 1px 0 #ffffff;" +
       "padding:2px;display:none}" +
-      ".menu.open{display:block}" +
+      ".menu.open{display:block;max-height:70vh;overflow-y:auto}" +
+      ".note{padding:4px 10px;color:#555;white-space:nowrap}" +
+      ".hide{font-size:10px;color:#555}" +
       ".item{display:block;width:100%;text-align:left;background:transparent;" +
       "border:1px solid transparent;border-radius:0;box-shadow:none;" +
       "padding:4px 18px 4px 22px;white-space:nowrap}" +
@@ -90,7 +127,7 @@
       "      <span class='dl-arrow'>&#8595;</span><span>Download this video</span>" +
       "      <span class='caret'></span></button>" +
       "    <button class='ctl' id='minBtn' title='Minimize'>&#8211;</button>" +
-      "    <button class='ctl' id='closeBtn' title='Close'>&#215;</button>" +
+      "    <button class='ctl' id='closeBtn' title='Hide button on this page'>&#215;</button>" +
       "  </div>" +
       "  <button class='mini' id='miniBtn' title='GeoDownload: download this video'>" +
       "    <span class='dl-arrow'>&#8595;</span><span>GeoDownload</span></button>" +
@@ -106,27 +143,13 @@
     miniBtn = shadow.getElementById("miniBtn");
     statusEl = shadow.getElementById("status");
 
-    QUALITIES.forEach(function (q) {
-      if (q.sep) {
-        var sep = document.createElement("div");
-        sep.className = "sep";
-        menu.appendChild(sep);
-      }
-      var item = document.createElement("button");
-      item.className = "item";
-      item.textContent = q.label;
-      item.addEventListener("click", function (e) {
-        e.preventDefault(); e.stopPropagation();
-        send(q.value);
-      });
-      menu.appendChild(item);
-    });
+    renderMenu(QUALITIES, null);
 
     mainBtn.addEventListener("click", function (e) {
       e.preventDefault(); e.stopPropagation();
       expanded = !expanded;
       menu.className = expanded ? "menu open" : "menu";
-      if (expanded) hideStatus();
+      if (expanded) { hideStatus(); loadFormats(); }
     });
     shadow.getElementById("minBtn").addEventListener("click", function (e) {
       e.preventDefault(); e.stopPropagation();
@@ -155,6 +178,82 @@
     host.addEventListener("mouseleave", function () {
       hoveringPanel = false; lastMove = Date.now(); queuePlace();
     });
+  }
+
+  // ---------- quality menu ----------
+  function menuItem(label, cls, fn) {
+    var item = document.createElement("button");
+    item.className = "item" + (cls ? " " + cls : "");
+    item.textContent = label;
+    item.addEventListener("click", function (e) {
+      e.preventDefault(); e.stopPropagation(); fn();
+    });
+    return item;
+  }
+  function menuSep() {
+    var sep = document.createElement("div");
+    sep.className = "sep";
+    return sep;
+  }
+  function renderMenu(list, note) {
+    if (!menu) return;
+    menu.innerHTML = "";
+    if (note) {
+      var n = document.createElement("div");
+      n.className = "note";
+      n.textContent = note;
+      menu.appendChild(n);
+    }
+    list.forEach(function (q) {
+      if (q.sep) menu.appendChild(menuSep());
+      menu.appendChild(menuItem(q.label, null, function () { send(q.value); }));
+    });
+    menu.appendChild(menuSep());
+    menu.appendChild(menuItem(
+      "Hide button on this site", "hide", function () {
+        expanded = false; menu.className = "menu";
+        var h = location.hostname.toLowerCase();
+        if (hiddenSites.indexOf(h) === -1) hiddenSites.push(h);
+        try { chrome.storage.local.set({ hiddenSites: hiddenSites }); } catch (e) {}
+        place();
+      }));
+    menu.appendChild(menuItem(
+      "Hide button everywhere", "hide", function () {
+        expanded = false; menu.className = "menu";
+        buttonEnabled = false;
+        try { chrome.storage.local.set({ videoButton: false }); } catch (e) {}
+        place();
+      }));
+  }
+  // Ask the desktop app for this video's real yt-dlp formats; the
+  // standard ladder stays if the app is off or the lookup fails.
+  function loadFormats() {
+    var url = downloadUrl();
+    if (formatsCache[url]) { renderMenu(formatsCache[url], null); return; }
+    if (formatsLoading) return;
+    formatsLoading = true;
+    renderMenu(QUALITIES, "Checking available qualities...");
+    try {
+      chrome.runtime.sendMessage({ type: "formats", url: url }, function (res) {
+        formatsLoading = false;
+        if (chrome.runtime.lastError || !res || !res.ok ||
+            !Array.isArray(res.qualities) || !res.qualities.length) {
+          if (expanded) renderMenu(QUALITIES, null);
+          return;
+        }
+        var list = [{ value: "Best",
+          label: "Best quality (" + res.qualities[0].label + ")" }];
+        res.qualities.forEach(function (q) {
+          list.push({ value: q.value, label: q.label });
+        });
+        list.push({ value: "Audio", label: "Audio only (MP3)", sep: true });
+        formatsCache[url] = list;
+        if (expanded) renderMenu(list, null);
+      });
+    } catch (e) {
+      formatsLoading = false;
+      if (expanded) renderMenu(QUALITIES, null);
+    }
   }
 
   // ---------- sending ----------
@@ -280,7 +379,9 @@
     var parent = document.fullscreenElement || document.documentElement;
     if (host.parentNode !== parent) parent.appendChild(host);
 
-    if (state === "closed") { host.style.display = "none"; return; }
+    if (!buttonEnabled || siteHidden() || state === "closed") {
+      host.style.display = "none"; return;
+    }
     hookVideos();
     var picked = pickVideo();
     if (!picked) { host.style.display = "none"; currentVideo = null; shownVideo = null; return; }

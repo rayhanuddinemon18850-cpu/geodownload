@@ -94,11 +94,16 @@
     <label>Video quality:
       <select id="quality">
         <option value="">Ask in app</option>
-        <option value="Best">Best quality</option>
+        <option value="Best">Best quality (highest)</option>
+        <option value="2160p">2160p</option>
+        <option value="1440p">1440p</option>
         <option value="1080p">1080p</option>
         <option value="720p">720p</option>
         <option value="480p">480p</option>
-        <option value="Audio">Audio MP3</option>
+        <option value="360p">360p</option>
+        <option value="240p">240p</option>
+        <option value="144p">144p</option>
+        <option value="Audio">Audio only (MP3)</option>
       </select>
     </label>
     <button id="tabBtn" class="full primary">Download current page / video</button>
@@ -117,6 +122,8 @@
   <fieldset>
     <legend>Options</legend>
     <label class="check"><input type="checkbox" id="autoCatch"> Auto-catch browser downloads</label>
+    <label class="check"><input type="checkbox" id="videoButton"> Show Download button on videos</label>
+    <label class="check"><input type="checkbox" id="hideSite"> <span id="hideSiteLabel">Hide button on this site</span></label>
     <div class="small">Sent so far: <b id="sentCount">0</b> &nbsp;<a id="resetCount">reset</a></div>
   </fieldset>
 

@@ -1,8 +1,9 @@
-// GeoDownload Helper v3.8 - original IDM-like browser integration
+// GeoDownload Helper v3.9 - original IDM-like browser integration
 // Works in Chrome and Microsoft Edge (same extension, load unpacked).
 const ENDPOINT = "http://127.0.0.1:8765/add";
 const ADDMANY_ENDPOINT = "http://127.0.0.1:8765/addmany";
 const SETTINGS_ENDPOINT = "http://127.0.0.1:8765/settings";
+const FORMATS_ENDPOINT = "http://127.0.0.1:8765/formats";
 const DEFAULT_EXTS = [".zip", ".rar", ".7z", ".tar", ".gz", ".exe", ".msi", ".mp4", ".mkv", ".avi", ".mov", ".webm", ".mp3", ".wav", ".flac", ".pdf", ".iso", ".apk", ".dmg", ".epub"];
 let settingsCache = null;
 let settingsAt = 0;
@@ -159,10 +160,12 @@ async function scanTabLinks(tabId) {
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
-  const v = await chrome.storage.local.get(["autoCatch", "quality"]);
+  const v = await chrome.storage.local.get(["autoCatch", "quality", "videoButton", "hiddenSites"]);
   const defaults = {};
   if (v.autoCatch === undefined) defaults.autoCatch = true;
   if (v.quality === undefined) defaults.quality = "Best";
+  if (v.videoButton === undefined) defaults.videoButton = true;
+  if (v.hiddenSites === undefined) defaults.hiddenSites = [];
   if (Object.keys(defaults).length) await chrome.storage.local.set(defaults);
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({ id: "geo-link", title: "Download link with GeoDownload", contexts: ["link"] });
@@ -220,6 +223,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       list.push({ url: msg.url, at: now });
       await chrome.storage.local.set({ skipNext: list.slice(-20) });
       sendResponse({ ok: true });
+    })();
+    return true;
+  }
+  if (msg.type === "formats" && msg.url) {
+    // Real yt-dlp quality list from the desktop app (can take a while
+    // on slow sites; content script keeps its fallback ladder).
+    (async () => {
+      try {
+        const res = await fetchTimeout(FORMATS_ENDPOINT, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: msg.url })
+        }, 30000);
+        const data = await res.json().catch(() => ({}));
+        sendResponse(data && data.ok ? data : { ok: false });
+      } catch (e) { sendResponse({ ok: false }); }
     })();
     return true;
   }

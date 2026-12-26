@@ -38,6 +38,38 @@ autoCatchEl.addEventListener("change", () => {
     : "Auto-catch OFF: browser nije download korbe.";
 });
 
+// ---- floating video button: global + per-site hide ----
+const videoButtonEl = document.getElementById("videoButton");
+const hideSiteEl = document.getElementById("hideSite");
+chrome.storage.local.get({ videoButton: true }, (v) => {
+  videoButtonEl.checked = v.videoButton !== false;
+});
+videoButtonEl.addEventListener("change", () => {
+  chrome.storage.local.set({ videoButton: videoButtonEl.checked });
+  statusEl.textContent = videoButtonEl.checked
+    ? "Video Download button ON."
+    : "Video Download button hidden everywhere.";
+});
+(async () => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  let host = "";
+  try { host = new URL(tab && tab.url).hostname.toLowerCase(); } catch (e) {}
+  if (!host) { hideSiteEl.disabled = true; return; }
+  document.getElementById("hideSiteLabel").textContent =
+    "Hide button on " + host;
+  const v = await chrome.storage.local.get({ hiddenSites: [] });
+  hideSiteEl.checked = (v.hiddenSites || []).includes(host);
+  hideSiteEl.addEventListener("change", async () => {
+    const cur = await chrome.storage.local.get({ hiddenSites: [] });
+    let list = (cur.hiddenSites || []).filter((d) => d !== host);
+    if (hideSiteEl.checked) list.push(host);
+    await chrome.storage.local.set({ hiddenSites: list });
+    statusEl.textContent = hideSiteEl.checked
+      ? "Button hidden on " + host + "."
+      : "Button shown on " + host + ".";
+  });
+})();
+
 // ---- sent count / badge ----
 function refreshCount() {
   chrome.storage.local.get({ sentCount: 0 }, (v) => {
