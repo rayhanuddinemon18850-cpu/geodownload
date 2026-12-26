@@ -236,7 +236,7 @@ class Seg
 
 static class Util
 {
-    public const string Version = "3.9";
+    public const string Version = "3.10";
 
     public static string Human(long bytes)
     {
@@ -747,8 +747,13 @@ class DownloadEngine
             string outTpl = Path.Combine(it.SaveFolder, "%(title).150s.%(ext)s");
             StringBuilder args = new StringBuilder();
             args.Append((it.Url.Contains("list=") || it.Url.Contains("/channel/") || it.Url.Contains("/@")) ? "--yes-playlist --continue --newline --progress " : "--no-playlist --continue --newline --progress ");
+            // Subtitles/thumbnail are best-effort extras: a subtitle
+            // HTTP 429 must never fail the actual video+audio download.
+            args.Append("--ignore-errors --no-abort-on-error ");
             args.Append("--write-thumbnail --convert-thumbnails jpg ");
-            if (Cfg.DownloadSubtitles) args.Append("--write-subs --write-auto-subs --sub-langs \"en.*,bn.*\" ");
+            // Manual subtitles only, exact languages. Auto-subs with
+            // en.*/bn.* pulled bn-orig/en-orig and hit HTTP 429.
+            if (Cfg.DownloadSubtitles) args.Append("--write-subs --sub-langs \"en,bn\" ");
             if (it.YtFormat == "Audio MP3")
                 args.Append("-x --audio-format mp3 ");
             else
@@ -791,8 +796,12 @@ class DownloadEngine
             it.SpeedBps = 0;
             if (it.CancelRequested) { it.Status = "Cancelled"; return; }
             if (it.PauseRequested) { it.Status = "Paused"; return; }
-            if (proc.ExitCode != 0)
+            bool mediaOk = File.Exists(it.FinalPath)
+                && new FileInfo(it.FinalPath).Length > 0;
+            if (!mediaOk)
                 throw new Exception(lastError.Length > 0 ? lastError : "yt-dlp exit " + proc.ExitCode);
+            // Exit != 0 with media present = an extra (subtitle/
+            // thumbnail) failed; the download itself succeeded.
             it.YtPercent = 100;
             if (File.Exists(it.FinalPath))
             {
@@ -846,8 +855,26 @@ class DownloadEngine
             if (d >= 0)
             {
                 string path = line.Substring(d + 12).Trim();
-                if (path.Length > 0)
+                // Only media destinations name the item; subtitle
+                // (.vtt) / thumbnail (.jpg) lines must not overwrite it.
+                string ext = Path.GetExtension(path).ToLowerInvariant();
+                if (path.Length > 0 && (ext == ".mp4" || ext == ".mkv"
+                    || ext == ".webm" || ext == ".mp3" || ext == ".m4a"
+                    || ext == ".mov" || ext == ".avi"))
                 {
+                    it.FileName = Path.GetFileName(path);
+                    string dir = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir)) it.SaveFolder = dir;
+                }
+            }
+            int mg = line.IndexOf("Merging formats into \"");
+            if (mg >= 0)
+            {
+                string rest = line.Substring(mg + 22);
+                int q = rest.IndexOf('"');
+                if (q > 0)
+                {
+                    string path = rest.Substring(0, q);
                     it.FileName = Path.GetFileName(path);
                     string dir = Path.GetDirectoryName(path);
                     if (!string.IsNullOrEmpty(dir)) it.SaveFolder = dir;
@@ -3419,7 +3446,7 @@ class MainForm : Form
                         if (json.Length > 0)
                         {
                             List<int> heights = new List<int>();
-                            foreach (Match m in Regex.Matches(json, "\"height\"\\s*:\\s*(\\d+)"))
+                            foreach (Match m in Regex.Matches(json, "\\"height\\"\\s*:\\s*(\\d+)"))
                             {
                                 int h = int.Parse(m.Groups[1].Value);
                                 if (h >= 100 && h <= 4320 && !heights.Contains(h))
@@ -3428,7 +3455,7 @@ class MainForm : Form
                             heights.Sort();
                             heights.Reverse();
                             bool audio = Regex.IsMatch(json,
-                                "\"acodec\"\\s*:\\s*\"(?!none)");
+                                "\\"acodec\\"\\s*:\\s*\\"(?!none)");
                             StringBuilder sb = new StringBuilder();
                             sb.Append("{\"ok\":true,\"qualities\":[");
                             for (int i = 0; i < heights.Count; i++)
