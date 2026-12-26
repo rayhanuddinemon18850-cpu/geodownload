@@ -49,8 +49,8 @@ jobs:
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.3.0' }}
-          name: GeoDownload ${{ github.ref_type == 'tag' && github.ref_name || 'v1.3.0' }}
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.3.1' }}
+          name: GeoDownload ${{ github.ref_type == 'tag' && github.ref_name || 'v1.3.1' }}
           body: |
             GeoDownload for Windows plus the Chrome extension.
 
