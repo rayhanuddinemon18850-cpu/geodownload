@@ -1,4 +1,5 @@
-// GeoDownload Helper v3.1 - original IDM-like browser integration
+// GeoDownload Helper v3.8 - original IDM-like browser integration
+// Works in Chrome and Microsoft Edge (same extension, load unpacked).
 const ENDPOINT = "http://127.0.0.1:8765/add";
 const ADDMANY_ENDPOINT = "http://127.0.0.1:8765/addmany";
 const SETTINGS_ENDPOINT = "http://127.0.0.1:8765/settings";
@@ -210,6 +211,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     getSettings().then((s) => sendResponse({ ok: true, settings: s }));
     return true;
   }
+  if (msg.type === "skipNext" && msg.url) {
+    // Alt+click: remember briefly so auto-catch leaves it to the browser.
+    (async () => {
+      const v = await chrome.storage.local.get({ skipNext: [] });
+      const now = Date.now();
+      const list = (v.skipNext || []).filter((x) => now - x.at < 60000);
+      list.push({ url: msg.url, at: now });
+      await chrome.storage.local.set({ skipNext: list.slice(-20) });
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
   if (msg.type === "ping") {
     pingApp().then((r) => sendResponse(r));
     return true;
@@ -231,6 +244,16 @@ chrome.downloads.onCreated.addListener(async (item) => {
     if (!autoCatch) return;
     const url = item.finalUrl || item.url;
     if (!url || !/^https?:\/\//i.test(url)) return;
+    // Alt+click skip: leave this one to the browser.
+    const skip = await chrome.storage.local.get({ skipNext: [] });
+    const now = Date.now();
+    const skipList = (skip.skipNext || []).filter((x) => now - x.at < 60000);
+    const skipIdx = skipList.findIndex((x) => x.url === url || x.url === item.url);
+    if (skipIdx >= 0) {
+      skipList.splice(skipIdx, 1);
+      await chrome.storage.local.set({ skipNext: skipList });
+      return;
+    }
     const settings = await getSettings();
     if (isExcepted(url, settings.siteExceptions)) return;
     // Sob site thekei auto GeoDownload diye download hobe

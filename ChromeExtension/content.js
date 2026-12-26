@@ -27,7 +27,10 @@
   var pointer = null;        // last {x, y} in client coords, or null
   var placeQueued = false;
   var scanTimer = null;
-  var lastMove = Date.now(); // show only a few seconds after mouse move
+  var lastMove = Date.now(); // last activity; auto-hide after ~3s idle
+  var hoveringPanel = false; // mouse is on the button itself: keep visible
+  var shownVideo = null;     // video the panel last appeared for
+  var hookedVideos = (typeof WeakSet !== "undefined") ? new WeakSet() : null;
 
   // ---------- build (once; rebuilt if the page removes it) ----------
   function build() {
@@ -36,13 +39,13 @@
     host.id = "geodownload-panel-host";
     host.style.cssText =
       "position:fixed;z-index:2147483647;display:none;left:0;top:0;" +
-      "margin:0;padding:0;border:0;background:transparent;";
+      "margin:0;padding:0;border:0;background:transparent;pointer-events:none;";
     shadow = host.attachShadow({ mode: "open" });
     shadow.innerHTML =
       "<style>" +
       ":host{all:initial}" +
       "*{box-sizing:border-box}" +
-      ".wrap{position:relative;display:inline-block;opacity:.94;filter:drop-shadow(0 2px 6px rgba(0,0,0,.35));" +
+      ".wrap{position:relative;display:inline-block;pointer-events:auto;opacity:.94;filter:drop-shadow(0 2px 6px rgba(0,0,0,.35));" +
       "font:11px Tahoma,'Segoe UI',Verdana,sans-serif;color:#111;" +
       "-webkit-user-select:none;user-select:none}" +
       ".bar{display:flex;align-items:stretch;gap:2px}" +
@@ -146,6 +149,12 @@
       function (ev) {
         host.addEventListener(ev, function (e) { e.stopPropagation(); });
       });
+    host.addEventListener("mouseenter", function () {
+      hoveringPanel = true; lastMove = Date.now();
+    });
+    host.addEventListener("mouseleave", function () {
+      hoveringPanel = false; lastMove = Date.now(); queuePlace();
+    });
   }
 
   // ---------- sending ----------
@@ -234,6 +243,25 @@
     return { video: chosen, rect: chosen.getBoundingClientRect() };
   }
 
+  // Appear when a video loads or starts playing (Facebook/YouTube SPA
+  // players swap <video> elements without a page load).
+  function hookVideos() {
+    var videos = document.querySelectorAll("video");
+    for (var i = 0; i < videos.length; i++) {
+      var v = videos[i];
+      if (hookedVideos) {
+        if (hookedVideos.has(v)) continue;
+        hookedVideos.add(v);
+      } else if (v.__geodownloadHooked) continue;
+      else v.__geodownloadHooked = true;
+      ["play", "playing", "loadeddata", "canplay"].forEach(function (ev) {
+        v.addEventListener(ev, function () {
+          if (state !== "closed") { lastMove = Date.now(); queuePlace(); }
+        });
+      });
+    }
+  }
+
   // ---------- placement ----------
   function place() {
     // SPA navigation (YouTube/Facebook): new URL -> panel comes back,
@@ -253,10 +281,17 @@
     if (host.parentNode !== parent) parent.appendChild(host);
 
     if (state === "closed") { host.style.display = "none"; return; }
-    if (!expanded && Date.now()-lastMove > 4000) { host.style.display = "none"; return; }
+    hookVideos();
     var picked = pickVideo();
-    if (!picked) { host.style.display = "none"; currentVideo = null; return; }
+    if (!picked) { host.style.display = "none"; currentVideo = null; shownVideo = null; return; }
+    // A video that just loaded / started playing (new pick) shows the
+    // button even without a mouse move; it then auto-hides when idle.
+    if (picked.video !== shownVideo) { shownVideo = picked.video; lastMove = Date.now(); }
     currentVideo = picked.video;
+    var statusShown = statusEl && statusEl.style.display === "block";
+    if (!expanded && !statusShown && !hoveringPanel && Date.now() - lastMove > 3000) {
+      host.style.display = "none"; return;
+    }
     var r = picked.rect;
 
     bar.style.display = state === "open" ? "flex" : "none";
@@ -288,7 +323,20 @@
   document.addEventListener("yt-navigate-finish", queuePlace);
   document.addEventListener("fullscreenchange", queuePlace);
   document.addEventListener("mousemove", function (e) {
-    pointer = { x: e.clientX, y: e.clientY }; lastMove = Date.now();
+    pointer = { x: e.clientX, y: e.clientY };
+    // Reappear on hover over the video or the button area only, not on
+    // mouse movement elsewhere on the page.
+    var over = hoveringPanel || (host && e.target === host);
+    if (!over) {
+      var videos = document.querySelectorAll("video");
+      for (var i = 0; i < videos.length; i++) {
+        var r = videos[i].getBoundingClientRect();
+        if (r.width >= MIN_W && r.height >= MIN_H &&
+            pointer.x >= r.left && pointer.x <= r.right &&
+            pointer.y >= r.top && pointer.y <= r.bottom) { over = true; break; }
+      }
+    }
+    if (over) lastMove = Date.now();
     queuePlace();
   }, { passive: true, capture: true });
   document.addEventListener("mouseout", function (e) {
@@ -314,6 +362,28 @@
       scanTimer = setTimeout(function () { scanTimer = null; place(); }, 250);
     }).observe(document.documentElement, { childList: true, subtree: true });
   } catch (e) {}
+
+  // Hotkeys on links:
+  //   Alt+click        skip GeoDownload capture (browser downloads it)
+  //   Alt+Shift+click  force capture with GeoDownload (any file type)
+  document.addEventListener("click", function (e) {
+    if (!e.altKey) return;
+    var a = e.target && e.target.closest ? e.target.closest("a[href]") : null;
+    if (!a || !/^https?:\/\//i.test(a.href)) return;
+    if (e.shiftKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        chrome.runtime.sendMessage({ type: "send", url: a.href });
+      } catch (err) {}
+    } else {
+      // Let the browser handle this click; tell the background script
+      // not to auto-catch the download it creates.
+      try {
+        chrome.runtime.sendMessage({ type: "skipNext", url: a.href });
+      } catch (err) {}
+    }
+  }, true);
 
   place();
 })();
