@@ -1,5 +1,6 @@
 // GeoDownload Helper v3.1 - original IDM-like browser integration
 const ENDPOINT = "http://127.0.0.1:8765/add";
+const ADDMANY_ENDPOINT = "http://127.0.0.1:8765/addmany";
 const SETTINGS_ENDPOINT = "http://127.0.0.1:8765/settings";
 const DEFAULT_EXTS = [".zip", ".rar", ".7z", ".tar", ".gz", ".exe", ".msi", ".mp4", ".mkv", ".avi", ".mov", ".webm", ".mp3", ".wav", ".flac", ".pdf", ".iso", ".apk", ".dmg", ".epub"];
 let settingsCache = null;
@@ -118,6 +119,25 @@ async function sendToApp(url, quality, quiet) {
   }
 }
 
+
+async function sendManyToApp(urls, quality) {
+  const list = (urls || []).filter((u) => /^https?:\/\//i.test(u)).slice(0, 100);
+  if (!list.length) return 0;
+  try {
+    const res = await fetchTimeout(ADDMANY_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ urls: list, quality: quality || undefined })
+    }, 8000);
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) { await bumpBadge(data.count || list.length); return data.count || list.length; }
+  } catch (e) {}
+  // Older app without /addmany: fall back to one-by-one.
+  let ok = 0;
+  for (const url of list) if (await sendToApp(url, quality, true)) ok++;
+  return ok;
+}
+
 async function scanTabLinks(tabId) {
   const settings = await getSettings();
   const results = await chrome.scripting.executeScript({
@@ -160,8 +180,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === "geo-all" && tab && tab.id) {
     const links = await scanTabLinks(tab.id);
     if (!links.length) { notify("GeoDownload", "No download links found on this page."); return; }
-    let ok = 0;
-    for (const url of links) if (await sendToApp(url, quality || undefined, true)) ok++;
+    const ok = await sendManyToApp(links, quality || undefined);
     notify("GeoDownload", ok + " download(s) added to GeoDownload.");
     return;
   }
@@ -181,10 +200,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === "sendAll" && Array.isArray(msg.urls)) {
     (async () => {
-      let okCount = 0;
-      for (const url of msg.urls.slice(0, 100)) {
-        if (await sendToApp(url, msg.quality, true)) okCount++;
-      }
+      const okCount = await sendManyToApp(msg.urls, msg.quality);
       notify("GeoDownload", okCount + " download(s) added to GeoDownload.");
       sendResponse({ ok: okCount > 0, count: okCount });
     })();
