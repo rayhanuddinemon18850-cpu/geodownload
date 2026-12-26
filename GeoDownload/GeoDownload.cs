@@ -160,6 +160,7 @@ class DownloadItem
 {
     public string Url = "";
     public string FileName = "";
+    public string Referrer = ""; // page the browser captured it from
     public string SaveFolder = "";
     public long Total = -1;
     public long Downloaded = 0;
@@ -235,7 +236,7 @@ class Seg
 
 static class Util
 {
-    public const string Version = "3.7";
+    public const string Version = "3.9";
 
     public static string Human(long bytes)
     {
@@ -307,21 +308,90 @@ static class Util
         catch { return false; }
     }
 
-    public static string FindYtDlp()
+    public static string ToolsDir
     {
-        string beside = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "yt-dlp.exe");
+        get
+        {
+            string d = Path.Combine(Environment.GetFolderPath(
+                Environment.SpecialFolder.ApplicationData), "GeoDownload", "tools");
+            try { Directory.CreateDirectory(d); } catch { }
+            return d;
+        }
+    }
+
+    static string FindTool(string name)
+    {
+        string beside = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, name);
         if (File.Exists(beside)) return beside;
+        string inTools = Path.Combine(ToolsDir, name);
+        if (File.Exists(inTools)) return inTools;
         string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
         foreach (string dir in pathEnv.Split(';'))
         {
             try
             {
-                string cand = Path.Combine(dir.Trim(), "yt-dlp.exe");
+                string cand = Path.Combine(dir.Trim(), name);
                 if (File.Exists(cand)) return cand;
             }
             catch { }
         }
         return null;
+    }
+
+    public static string FindYtDlp() { return FindTool("yt-dlp.exe"); }
+    public static string FindFfmpeg() { return FindTool("ffmpeg.exe"); }
+
+    static void DownloadToolFile(string url, string dest,
+        Action<string, long, long> progress, string label)
+    {
+        ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+        req.UserAgent = "GeoDownload/" + Version;
+        req.AllowAutoRedirect = true;
+        string tmp = dest + ".part";
+        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+        using (Stream src = resp.GetResponseStream())
+        using (FileStream dst = new FileStream(tmp, FileMode.Create, FileAccess.Write))
+        {
+            long total = resp.ContentLength, done = 0;
+            byte[] buf = new byte[81920]; int n;
+            while ((n = src.Read(buf, 0, buf.Length)) > 0)
+            {
+                dst.Write(buf, 0, n); done += n;
+                if (progress != null) progress(label, done, total);
+            }
+        }
+        if (File.Exists(dest)) File.Delete(dest);
+        File.Move(tmp, dest);
+    }
+
+    // Auto-download yt-dlp + ffmpeg on first video download.
+    // No manual step: official GitHub releases into %AppData%\GeoDownload\tools.
+    public static void EnsureVideoTools(Action<string, long, long> progress)
+    {
+        if (FindYtDlp() == null)
+            DownloadToolFile(
+                "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+                Path.Combine(ToolsDir, "yt-dlp.exe"), progress, "yt-dlp");
+        if (FindFfmpeg() == null)
+        {
+            string zip = Path.Combine(ToolsDir, "ffmpeg.zip");
+            DownloadToolFile(
+                "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+                zip, progress, "ffmpeg");
+            using (ZipArchive za = ZipFile.OpenRead(zip))
+            {
+                foreach (ZipArchiveEntry e in za.Entries)
+                {
+                    string fn = Path.GetFileName(e.FullName);
+                    if (fn == "ffmpeg.exe" || fn == "ffprobe.exe")
+                        e.ExtractToFile(Path.Combine(ToolsDir, fn), true);
+                }
+            }
+            try { File.Delete(zip); } catch { }
+        }
+        if (FindYtDlp() == null)
+            throw new Exception("yt-dlp download holo na. Internet check kore abar try koro.");
     }
 
     public static bool IsUrl(string text)
@@ -497,10 +567,16 @@ class DownloadEngine
 
     public DownloadEngine(Settings cfg) { Cfg = cfg; }
 
-    public HttpWebRequest CreateHttp(string url)
+    public HttpWebRequest CreateHttp(string url) { return CreateHttp(url, null); }
+
+    public HttpWebRequest CreateHttp(string url, string referrer)
     {
         HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
         req.UserAgent = "GeoDownload/" + Util.Version;
+        // Many download sites 403 without the page referrer (IDM sends it too).
+        if (!string.IsNullOrEmpty(referrer)
+            && (referrer.StartsWith("http://") || referrer.StartsWith("https://")))
+            try { req.Referer = referrer; } catch { }
         req.Timeout = 30000;
         req.ReadWriteTimeout = 30000;
         ApplyProxy(req);
@@ -597,7 +673,7 @@ class DownloadEngine
     void Probe(DownloadItem it)
     {
         // Range probe: GET bytes=0-0
-        HttpWebRequest req = CreateHttp(it.Url);
+        HttpWebRequest req = CreateHttp(it.Url, it.Referrer);
         req.Method = "GET";
         req.AddRange(0, 0);
         using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
@@ -652,8 +728,12 @@ class DownloadEngine
         try
         {
             Directory.CreateDirectory(it.SaveFolder);
+            Util.EnsureVideoTools(delegate(string label, long done, long total)
+            {
+                it.Status = "Downloading " + label + (total > 0
+                    ? " " + (done * 100 / total) + "%" : "...");
+            });
             string exe = Util.FindYtDlp();
-            if (exe == null) throw new Exception("yt-dlp.exe paoa jayni. GeoDownload.exe-r pashe rakho.");
             string format = "bv*+ba/b";
             Match qm = Regex.Match(it.YtFormat ?? "", "^(\\d{3,4})p$");
             if (qm.Success)
@@ -673,8 +753,8 @@ class DownloadEngine
                 args.Append("-x --audio-format mp3 ");
             else
                 args.Append("-f \"").Append(format).Append("\" --merge-output-format mp4 ");
-            string ffmpeg = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffmpeg.exe");
-            if (File.Exists(ffmpeg))
+            string ffmpeg = Util.FindFfmpeg();
+            if (ffmpeg != null)
                 args.Append("--ffmpeg-location \"").Append(ffmpeg).Append("\" ");
             if (Cfg.SpeedLimitKB > 0) args.Append("--limit-rate ").Append(Cfg.SpeedLimitKB).Append("K ");
             args.Append("-o \"").Append(outTpl).Append("\" \"").Append(it.Url).Append("\"");
@@ -1104,7 +1184,7 @@ class DownloadEngine
         }
         seg.DownloadedBytes = have;
         if (seg.Length > 0 && have >= seg.Length) { seg.Done = true; return; }
-        HttpWebRequest req = CreateHttp(it.Url);
+        HttpWebRequest req = CreateHttp(it.Url, it.Referrer);
         if (it.AcceptRanges && seg.End >= 0)
             req.AddRange(seg.Start + have, seg.End);
         else if (have > 0 && it.AcceptRanges)
@@ -1253,6 +1333,186 @@ class AddUrlDialog : Form
         cancel.DialogResult = DialogResult.Cancel;
         AcceptButton = ok; CancelButton = cancel;
         Controls.AddRange(new Control[] { l1, UrlBox, l2, NameBox, l3, FolderBox, browse, StartNowBox, ok, cancel });
+    }
+}
+
+// IDM-like "Download File Info" shown for browser-captured downloads
+// before anything starts: filename / category / folder / size, then
+// Start Download, Download Later (queued paused) or Cancel.
+class DownloadFileInfoDialog : Form
+{
+    public TextBox NameBox, FolderBox;
+    public ComboBox CategoryBox, QueueBox;
+    public string Choice = "cancel"; // start | later | cancel
+    string baseFolder;
+    bool folderTouched = false;
+    bool initializing = true;
+    Label sizeLabel;
+
+    public DownloadFileInfoDialog(string url, string fileName, string category,
+        string folder, string baseFolder, long size, string referrer, bool isVideo)
+    {
+        this.baseFolder = baseFolder;
+        Text = "Download File Info - GeoDownload";
+        Width = 580; Height = 372;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false; MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        TopMost = true;
+        Font = new Font("Segoe UI", 9f);
+
+        Panel head = new Panel();
+        head.Left = 0; head.Top = 0; head.Width = 580; head.Height = 44;
+        head.BackColor = Color.FromArgb(21, 101, 192);
+        Label ht = new Label();
+        ht.Text = "Download File Info";
+        ht.ForeColor = Color.White;
+        ht.Font = new Font("Segoe UI", 13f, FontStyle.Bold);
+        ht.Left = 14; ht.Top = 8; ht.Width = 400; ht.Height = 28;
+        head.Controls.Add(ht);
+        Controls.Add(head);
+
+        Label l1 = MkLabel("URL:", 58);
+        TextBox urlBox = new TextBox();
+        urlBox.Left = 110; urlBox.Top = 56; urlBox.Width = 440;
+        urlBox.Text = url; urlBox.ReadOnly = true;
+        urlBox.BackColor = Color.FromArgb(245, 245, 245);
+
+        Label l2 = MkLabel("File name:", 92);
+        NameBox = new TextBox();
+        NameBox.Left = 110; NameBox.Top = 90; NameBox.Width = 440;
+        NameBox.Text = fileName;
+
+        Label l3 = MkLabel("Category:", 126);
+        CategoryBox = new ComboBox();
+        CategoryBox.Left = 110; CategoryBox.Top = 124; CategoryBox.Width = 180;
+        CategoryBox.DropDownStyle = ComboBoxStyle.DropDownList;
+        CategoryBox.Items.AddRange(new object[] {
+            "Video", "Music", "Documents", "Programs", "Compressed", "Other" });
+        int ci = CategoryBox.Items.IndexOf(category);
+        CategoryBox.SelectedIndex = ci >= 0 ? ci : 5;
+
+        Label l4 = MkLabel("Size:", 126);
+        l4.Left = 310; l4.Width = 44;
+        sizeLabel = new Label();
+        sizeLabel.Left = 356; sizeLabel.Top = 126; sizeLabel.Width = 194;
+        sizeLabel.Text = size > 0 ? Util.Human(size) : "Unknown";
+        sizeLabel.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+
+        Label l5 = MkLabel("Save to:", 160);
+        FolderBox = new TextBox();
+        FolderBox.Left = 110; FolderBox.Top = 158; FolderBox.Width = 358;
+        FolderBox.Text = folder;
+        Button browse = new Button();
+        browse.Text = "Browse..."; browse.Left = 476; browse.Top = 156; browse.Width = 74;
+        browse.Click += delegate
+        {
+            using (FolderBrowserDialog d = new FolderBrowserDialog())
+            {
+                d.SelectedPath = FolderBox.Text;
+                if (d.ShowDialog() == DialogResult.OK)
+                { FolderBox.Text = d.SelectedPath; folderTouched = true; }
+            }
+        };
+
+        Label l6 = MkLabel("Queue:", 194);
+        QueueBox = new ComboBox();
+        QueueBox.Left = 110; QueueBox.Top = 192; QueueBox.Width = 180;
+        QueueBox.DropDownStyle = ComboBoxStyle.DropDownList;
+        QueueBox.Items.AddRange(new object[] { "Queue 1", "Queue 2" });
+        QueueBox.SelectedIndex = 0;
+
+        Label note = new Label();
+        note.Left = 110; note.Top = 224; note.Width = 440; note.Height = 32;
+        note.ForeColor = Color.FromArgb(90, 90, 90);
+        note.Text = isVideo
+            ? "Video-r asol naam download-er somoy bosbe. Folder/category ekhan theke bodlano jabe."
+            : "Start Download dile ekhoni shuru hobe. Download Later dile list-e thakbe, pore start korte parba.";
+
+        Button start = new Button();
+        start.Text = "Start Download";
+        start.Left = 216; start.Top = 282; start.Width = 130; start.Height = 32;
+        start.BackColor = Color.FromArgb(21, 101, 192);
+        start.ForeColor = Color.White;
+        start.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+        start.Click += delegate { Choice = "start"; DialogResult = DialogResult.OK; Close(); };
+
+        Button later = new Button();
+        later.Text = "Download Later";
+        later.Left = 354; later.Top = 282; later.Width = 118; later.Height = 32;
+        later.Click += delegate { Choice = "later"; DialogResult = DialogResult.OK; Close(); };
+
+        Button cancel = new Button();
+        cancel.Text = "Cancel";
+        cancel.Left = 480; cancel.Top = 282; cancel.Width = 70; cancel.Height = 32;
+        cancel.DialogResult = DialogResult.Cancel;
+
+        AcceptButton = start; CancelButton = cancel;
+        Controls.AddRange(new Control[] {
+            l1, urlBox, l2, NameBox, l3, CategoryBox, l4, sizeLabel,
+            l5, FolderBox, browse, l6, QueueBox, note, start, later, cancel });
+
+        CategoryBox.SelectedIndexChanged += delegate
+        {
+            if (initializing || folderTouched) return;
+            FolderBox.Text = Path.Combine(baseFolder, CategoryBox.SelectedItem.ToString());
+        };
+        NameBox.TextChanged += delegate
+        {
+            if (initializing) return;
+            string cat = Util.CategoryFolder(NameBox.Text.Trim());
+            if (CategoryBox.SelectedItem == null
+                || CategoryBox.SelectedItem.ToString() != cat)
+            {
+                int i = CategoryBox.Items.IndexOf(cat);
+                if (i >= 0) CategoryBox.SelectedIndex = i;
+            }
+        };
+        FolderBox.TextChanged += delegate
+        { if (!initializing) folderTouched = true; };
+        initializing = false;
+
+        // Size unknown (context-menu / video-button capture): ask the
+        // server with a HEAD request in the background, fill it in if
+        // it answers. Never blocks the dialog.
+        if (size <= 0 && !isVideo && Util.IsUrl(url))
+        {
+            sizeLabel.Text = "Checking...";
+            string u = url, rf = referrer;
+            Thread t = new Thread(delegate()
+            {
+                long found = -1;
+                try
+                {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(u);
+                    req.Method = "HEAD";
+                    req.Timeout = 6000;
+                    req.UserAgent = "GeoDownload/" + Util.Version;
+                    if (!string.IsNullOrEmpty(rf))
+                        try { req.Referer = rf; } catch { }
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                        found = resp.ContentLength;
+                }
+                catch { }
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        sizeLabel.Text = found > 0 ? Util.Human(found) : "Unknown";
+                    });
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            Shown += delegate { t.Start(); };
+        }
+    }
+
+    Label MkLabel(string text, int top)
+    {
+        Label l = new Label();
+        l.Text = text; l.Left = 14; l.Top = top; l.Width = 92;
+        return l;
     }
 }
 
@@ -1671,6 +1931,355 @@ class FinishCountdownDialog : Form
     }
 }
 
+
+// ---- Account sync (Firebase, same project as Multi Account Manager) ----
+// Gmail-only login/register. Syncs ONLY the download list + a whitelist of
+// settings to Firestore users/{uid}/geodownload/state. Passwords, cookies,
+// proxy/site logins and login sessions are NEVER synced. The Firebase
+// password is never stored; only the refresh token is kept, DPAPI-encrypted
+// (Windows user account) in %AppData%\GeoDownload\firebase-auth.bin.
+static class FirebaseSync
+{
+    const string ApiKey = "AIzaSyB4__u_N8eKnXrqvMIjIGezZPE9XT-w55A";
+    const string ProjectId = "multi-account-manager-46595";
+    public static string Email = "";
+    public static string Uid = "";
+    static string IdToken = "";
+    static string RefreshToken = "";
+    static DateTime TokenExpiry = DateTime.MinValue;
+    public static bool LoggedIn { get { return Uid.Length > 0 && RefreshToken.Length > 0; } }
+
+    static string AuthFile
+    {
+        get
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(
+                Environment.SpecialFolder.ApplicationData), "GeoDownload");
+            try { Directory.CreateDirectory(dir); } catch { }
+            return Path.Combine(dir, "firebase-auth.bin");
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DataBlob { public int cbData; public IntPtr pbData; }
+    [DllImport("crypt32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CryptProtectData(ref DataBlob pDataIn, string szDataDescr,
+        IntPtr pOptionalEntropy, IntPtr pvReserved, IntPtr pPromptStruct,
+        int dwFlags, ref DataBlob pDataOut);
+    [DllImport("crypt32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CryptUnprotectData(ref DataBlob pDataIn, IntPtr ppszDataDescr,
+        IntPtr pOptionalEntropy, IntPtr pvReserved, IntPtr pPromptStruct,
+        int dwFlags, ref DataBlob pDataOut);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr hMem);
+
+    static byte[] Dpapi(byte[] data, bool protect)
+    {
+        DataBlob inB = new DataBlob(); DataBlob outB = new DataBlob();
+        inB.cbData = data.Length;
+        inB.pbData = Marshal.AllocHGlobal(data.Length);
+        try
+        {
+            Marshal.Copy(data, 0, inB.pbData, data.Length);
+            bool ok = protect
+                ? CryptProtectData(ref inB, "GeoDownload", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, ref outB)
+                : CryptUnprotectData(ref inB, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, ref outB);
+            if (!ok) return null;
+            byte[] result = new byte[outB.cbData];
+            Marshal.Copy(outB.pbData, result, 0, outB.cbData);
+            return result;
+        }
+        catch { return null; }
+        finally
+        {
+            Marshal.FreeHGlobal(inB.pbData);
+            if (outB.pbData != IntPtr.Zero) LocalFree(outB.pbData);
+        }
+    }
+
+    public static void SaveAuth()
+    {
+        try
+        {
+            if (!LoggedIn) { if (File.Exists(AuthFile)) File.Delete(AuthFile); return; }
+            string plain = Email + "\n" + Uid + "\n" + RefreshToken;
+            byte[] enc = Dpapi(Encoding.UTF8.GetBytes(plain), true);
+            if (enc != null) File.WriteAllBytes(AuthFile, enc);
+        }
+        catch { }
+    }
+
+    public static void LoadAuth()
+    {
+        try
+        {
+            if (!File.Exists(AuthFile)) return;
+            byte[] dec = Dpapi(File.ReadAllBytes(AuthFile), false);
+            if (dec == null) return;
+            string[] p = Encoding.UTF8.GetString(dec).Split('\n');
+            if (p.Length >= 3) { Email = p[0].Trim(); Uid = p[1].Trim(); RefreshToken = p[2].Trim(); }
+        }
+        catch { }
+    }
+
+    public static void Logout()
+    {
+        Email = ""; Uid = ""; IdToken = ""; RefreshToken = "";
+        TokenExpiry = DateTime.MinValue;
+        SaveAuth();
+    }
+
+    // Gmail only, like Multi Account Manager: googlemail -> gmail, dots and
+    // +tags removed so one mailbox = one account. Temp mail is rejected.
+    public static string NormalizeGmail(string email)
+    {
+        string e = (email ?? "").Trim().ToLowerInvariant();
+        int at = e.LastIndexOf('@');
+        if (at < 1) return null;
+        string local = e.Substring(0, at);
+        string domain = e.Substring(at + 1);
+        if (domain != "gmail.com" && domain != "googlemail.com") return null;
+        int plus = local.IndexOf('+');
+        if (plus >= 0) local = local.Substring(0, plus);
+        local = local.Replace(".", "");
+        if (local.Length == 0) return null;
+        return local + "@gmail.com";
+    }
+
+    static string JsonStr(string json, string field)
+    {
+        Match m = Regex.Match(json ?? "", "\"" + field + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+        return m.Success ? UnescapeJson(m.Groups[1].Value) : "";
+    }
+
+    public static string UnescapeJson(string v)
+    {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < v.Length; i++)
+        {
+            char c = v[i];
+            if (c == '\\' && i + 1 < v.Length)
+            {
+                char n = v[++i];
+                if (n == 'n') sb.Append('\n');
+                else if (n == 'r') sb.Append('\r');
+                else if (n == 't') sb.Append('\t');
+                else if (n == 'u' && i + 4 < v.Length)
+                {
+                    int code;
+                    if (int.TryParse(v.Substring(i + 1, 4), NumberStyles.HexNumber,
+                        CultureInfo.InvariantCulture, out code)) { sb.Append((char)code); i += 4; }
+                    else sb.Append(n);
+                }
+                else sb.Append(n);
+            }
+            else sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    public static string EscapeJson(string v)
+    {
+        return (v ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"")
+            .Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t");
+    }
+
+    static string Http(string method, string url, string body, string bearer, out int status)
+    {
+        status = 0;
+        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+        req.Method = method;
+        req.Timeout = 30000;
+        req.ContentType = body != null && body.StartsWith("grant_type")
+            ? "application/x-www-form-urlencoded" : "application/json";
+        if (!string.IsNullOrEmpty(bearer)) req.Headers["Authorization"] = "Bearer " + bearer;
+        if (body != null)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(body);
+            req.ContentLength = bytes.Length;
+            using (Stream st = req.GetRequestStream()) st.Write(bytes, 0, bytes.Length);
+        }
+        try
+        {
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            {
+                status = (int)resp.StatusCode;
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    return sr.ReadToEnd();
+            }
+        }
+        catch (WebException we)
+        {
+            HttpWebResponse resp = we.Response as HttpWebResponse;
+            if (resp == null) throw;
+            status = (int)resp.StatusCode;
+            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                return sr.ReadToEnd();
+        }
+    }
+
+    static string Friendly(string json, string fallback)
+    {
+        string msg = JsonStr(json, "message");
+        if (msg.Contains("EMAIL_EXISTS")) return "This Gmail is already registered. Please log in.";
+        if (msg.Contains("EMAIL_NOT_FOUND") || msg.Contains("INVALID_PASSWORD")
+            || msg.Contains("INVALID_LOGIN_CREDENTIALS")) return "Wrong Gmail or password.";
+        if (msg.Contains("WEAK_PASSWORD")) return "Password must be at least 6 characters.";
+        if (msg.Contains("TOO_MANY_ATTEMPTS")) return "Too many tries. Please wait and try again.";
+        return fallback;
+    }
+
+    // action: signInWithPassword or signUp. Returns null on success.
+    public static string Authenticate(string action, string email, string password)
+    {
+        string norm = NormalizeGmail(email);
+        if (norm == null) return "Please use a Gmail address.";
+        try
+        {
+            int status;
+            string body = "{\"email\":\"" + EscapeJson(norm) + "\",\"password\":\""
+                + EscapeJson(password) + "\",\"returnSecureToken\":true}";
+            string resp = Http("POST",
+                "https://identitytoolkit.googleapis.com/v1/accounts:" + action + "?key=" + ApiKey,
+                body, null, out status);
+            if (status != 200) return Friendly(resp, "Could not log in. Please try again.");
+            Email = norm;
+            Uid = JsonStr(resp, "localId");
+            IdToken = JsonStr(resp, "idToken");
+            RefreshToken = JsonStr(resp, "refreshToken");
+            TokenExpiry = DateTime.UtcNow.AddMinutes(50);
+            SaveAuth();
+            if (action == "signUp") SendOob("VERIFY_EMAIL", norm);
+            return null;
+        }
+        catch (Exception ex) { return "Network error: " + ex.Message; }
+    }
+
+    public static string SendOob(string type, string email)
+    {
+        try
+        {
+            string norm = NormalizeGmail(email);
+            if (norm == null) return "Please use a Gmail address.";
+            string body = type == "PASSWORD_RESET"
+                ? "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"" + EscapeJson(norm) + "\"}"
+                : "{\"requestType\":\"VERIFY_EMAIL\",\"idToken\":\"" + EscapeJson(IdToken) + "\"}";
+            int status;
+            string resp = Http("POST",
+                "https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=" + ApiKey,
+                body, null, out status);
+            return status == 200 ? null : Friendly(resp, "Could not send email. Please try again.");
+        }
+        catch (Exception ex) { return "Network error: " + ex.Message; }
+    }
+
+    static bool EnsureToken()
+    {
+        if (!LoggedIn) return false;
+        if (IdToken.Length > 0 && DateTime.UtcNow < TokenExpiry) return true;
+        try
+        {
+            int status;
+            string resp = Http("POST",
+                "https://securetoken.googleapis.com/v1/token?key=" + ApiKey,
+                "grant_type=refresh_token&refresh_token=" + Uri.EscapeDataString(RefreshToken),
+                null, out status);
+            if (status != 200) { Logout(); return false; }
+            IdToken = JsonStr(resp, "id_token");
+            string rt = JsonStr(resp, "refresh_token");
+            if (rt.Length > 0) RefreshToken = rt;
+            string uid = JsonStr(resp, "user_id");
+            if (uid.Length > 0) Uid = uid;
+            TokenExpiry = DateTime.UtcNow.AddMinutes(50);
+            SaveAuth();
+            return IdToken.Length > 0;
+        }
+        catch { return false; }
+    }
+
+    static string DocUrl
+    {
+        get
+        {
+            return "https://firestore.googleapis.com/v1/projects/" + ProjectId
+                + "/databases/(default)/documents/users/" + Uid + "/geodownload/state";
+        }
+    }
+
+    // Returns payload JSON string, "" if no document yet, null on error.
+    public static string Pull(out long updatedAt)
+    {
+        updatedAt = 0;
+        if (!EnsureToken()) return null;
+        try
+        {
+            int status;
+            string resp = Http("GET", DocUrl, null, IdToken, out status);
+            if (status == 404) return "";
+            if (status != 200) return null;
+            Match m = Regex.Match(resp, "\"updatedAt\"\\s*:\\s*\\{\\s*\"integerValue\"\\s*:\\s*\"(\\d+)\"");
+            if (m.Success) long.TryParse(m.Groups[1].Value, out updatedAt);
+            Match p = Regex.Match(resp, "\"payload\"\\s*:\\s*\\{\\s*\"stringValue\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+            return p.Success ? UnescapeJson(p.Groups[1].Value) : "";
+        }
+        catch { return null; }
+    }
+
+    public static bool Push(string payload, long updatedAt)
+    {
+        if (!EnsureToken()) return false;
+        try
+        {
+            string body = "{\"fields\":{\"payload\":{\"stringValue\":\"" + EscapeJson(payload)
+                + "\"},\"updatedAt\":{\"integerValue\":\"" + updatedAt + "\"}}}";
+            int status;
+            Http("PATCH", DocUrl + "?updateMask.fieldPaths=payload&updateMask.fieldPaths=updatedAt",
+                body, IdToken, out status);
+            return status == 200;
+        }
+        catch { return false; }
+    }
+}
+
+class LoginDialog : Form
+{
+    public TextBox EmailBox, PassBox;
+    public string Mode = ""; // login / register / reset
+    public LoginDialog(string email)
+    {
+        Text = "Account - GeoDownload";
+        Width = 380; Height = 250;
+        StartPosition = FormStartPosition.CenterParent;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false; MinimizeBox = false;
+        Font = new Font("Tahoma", 8.25f);
+        Label info = new Label();
+        info.Text = "Gmail diye login korle download list ar settings\nonno PC-teo sync hobe. Shudhu Gmail cholbe.";
+        info.Left = 14; info.Top = 10; info.Width = 340; info.Height = 34;
+        Controls.Add(info);
+        Label le = new Label(); le.Text = "Gmail address"; le.Left = 14; le.Top = 52; le.Width = 90;
+        EmailBox = new TextBox(); EmailBox.Left = 110; EmailBox.Top = 50; EmailBox.Width = 240;
+        EmailBox.Text = email ?? "";
+        Label lp = new Label(); lp.Text = "Password"; lp.Left = 14; lp.Top = 84; lp.Width = 90;
+        PassBox = new TextBox(); PassBox.Left = 110; PassBox.Top = 82; PassBox.Width = 240;
+        PassBox.PasswordChar = '*';
+        Controls.AddRange(new Control[] { le, EmailBox, lp, PassBox });
+        Button login = new Button(); login.Text = "Log in"; login.Left = 110; login.Top = 122; login.Width = 78;
+        login.Click += delegate { Mode = "login"; DialogResult = DialogResult.OK; };
+        Button reg = new Button(); reg.Text = "Register"; reg.Left = 194; reg.Top = 122; reg.Width = 78;
+        reg.Click += delegate { Mode = "register"; DialogResult = DialogResult.OK; };
+        Button cancel = new Button(); cancel.Text = "Cancel"; cancel.Left = 278; cancel.Top = 122; cancel.Width = 72;
+        cancel.DialogResult = DialogResult.Cancel;
+        LinkLabel forgot = new LinkLabel(); forgot.Text = "Forgot password?";
+        forgot.Left = 110; forgot.Top = 158; forgot.Width = 140;
+        forgot.Click += delegate { Mode = "reset"; DialogResult = DialogResult.OK; };
+        Label spam = new Label();
+        spam.Text = "Verification email Spam folder-e jete pare, check koro.";
+        spam.Left = 14; spam.Top = 184; spam.Width = 340;
+        Controls.AddRange(new Control[] { login, reg, cancel, forgot, spam });
+        AcceptButton = login; CancelButton = cancel;
+    }
+}
+
 class MainForm : Form
 {
     Settings cfg = new Settings();
@@ -1681,7 +2290,8 @@ class MainForm : Form
     TreeView catTree;
     string selectedCategory = "All";
     MenuStrip mainMenu;
-    ToolStripMenuItem mnuTasks, mnuDownloads, mnuView, mnuHelp, mnuDark, mnuBangla;
+    ToolStripMenuItem mnuTasks, mnuDownloads, mnuView, mnuHelp, mnuDark, mnuBangla, mnuAccount, mnuAccountStatus;
+    bool syncDirty = false; bool syncRunning = false; DateTime lastSyncPush = DateTime.MinValue; long lastSyncAt = 0;
     ToolStripProgressBar bar;
     ToolStripStatusLabel statusLabel;
     NotifyIcon tray;
@@ -1977,7 +2587,19 @@ class MainForm : Form
             MessageBox.Show("GeoDownload " + Util.Version + "\nDownload manager - multi-connection, YouTube/Facebook, Site Grabber.",
                 "About GeoDownload");
         });
-        mainMenu.Items.AddRange(new ToolStripItem[] { mnuTasks, mnuDownloads, mnuView, mnuHelp });
+        
+        mnuAccount = new ToolStripMenuItem("Account");
+        mnuAccountStatus = new ToolStripMenuItem("Not logged in");
+        mnuAccountStatus.Enabled = false;
+        mnuAccount.DropDownItems.Add(mnuAccountStatus);
+        mnuAccount.DropDownItems.Add("Log in / Register...", null, delegate { ShowLogin(); });
+        mnuAccount.DropDownItems.Add("Sync Now", null, delegate { SyncNow(true); });
+        mnuAccount.DropDownItems.Add("Log out", null, delegate
+        {
+            FirebaseSync.Logout(); UpdateAccountMenu();
+            MessageBox.Show("Logged out. Download list ekhon shudhu ei PC-te thakbe.", "GeoDownload");
+        });
+        mainMenu.Items.AddRange(new ToolStripItem[] { mnuTasks, mnuDownloads, mnuView, mnuAccount, mnuHelp });
         MainMenuStrip = mainMenu;
 
         // --- Toolbar ---
@@ -2160,6 +2782,9 @@ class MainForm : Form
             }
         };
         LoadHistory();
+        FirebaseSync.LoadAuth();
+        UpdateAccountMenu();
+        if (FirebaseSync.LoggedIn) SyncNow(false);
         ApplyTheme();
         ApplyToolbar();
         ApplyLanguage();
@@ -2682,6 +3307,9 @@ class MainForm : Form
                 {
                     string url = ctx.Request.QueryString["url"];
                     string quality = ctx.Request.QueryString["quality"];
+                    string fileName = ctx.Request.QueryString["filename"];
+                    string referrer = ctx.Request.QueryString["referrer"];
+                    string sizeText = ctx.Request.QueryString["size"];
                     if (ctx.Request.HasEntityBody)
                     {
                         using (StreamReader r = new StreamReader(ctx.Request.InputStream, Encoding.UTF8))
@@ -2689,13 +3317,19 @@ class MainForm : Form
                             string body = r.ReadToEnd();
                             if (string.IsNullOrEmpty(url)) url = ExtractUrl(body);
                             if (string.IsNullOrEmpty(quality)) quality = ExtractField(body, "quality");
+                            if (string.IsNullOrEmpty(fileName)) fileName = ExtractField(body, "filename");
+                            if (string.IsNullOrEmpty(referrer)) referrer = ExtractField(body, "referrer");
+                            if (string.IsNullOrEmpty(sizeText)) sizeText = ExtractField(body, "size");
                         }
                     }
                     if (Util.IsUrl(url))
                     {
                         string u = url.Trim();
                         string q = NormalizeQuality(quality);
-                        SafeUi(delegate { AddUrl(u, true, false, "Queue 1", q); Show(); WindowState = FormWindowState.Normal; });
+                        string fn = fileName, rf = referrer;
+                        long capSize = -1;
+                        long.TryParse(sizeText, out capSize);
+                        SafeUi(delegate { AddUrl(u, true, false, "Queue 1", q, fn, rf, true, capSize); Show(); WindowState = FormWindowState.Normal; });
                         reply = "{\"ok\":true}";
                     }
                     else reply = "{\"ok\":false,\"error\":\"no url\"}";
@@ -2785,7 +3419,7 @@ class MainForm : Form
                         if (json.Length > 0)
                         {
                             List<int> heights = new List<int>();
-                            foreach (Match m in Regex.Matches(json, @"""height""\s*:\s*(\d+)"))
+                            foreach (Match m in Regex.Matches(json, "\\"height\\"\\s*:\\s*(\\d+)"))
                             {
                                 int h = int.Parse(m.Groups[1].Value);
                                 if (h >= 100 && h <= 4320 && !heights.Contains(h))
@@ -2794,7 +3428,7 @@ class MainForm : Form
                             heights.Sort();
                             heights.Reverse();
                             bool audio = Regex.IsMatch(json,
-                            @"""acodec""\s*:\s*""(?!none)");
+                                "\\"acodec\\"\\s*:\\s*\\"(?!none)");
                             StringBuilder sb = new StringBuilder();
                             sb.Append("{\"ok\":true,\"qualities\":[");
                             for (int i = 0; i < heights.Count; i++)
@@ -2863,17 +3497,58 @@ class MainForm : Form
 
     bool PrepareYtDlp(DownloadItem it, string quality)
     {
-        if (Util.FindYtDlp() == null)
+        if (Util.FindYtDlp() == null || Util.FindFfmpeg() == null)
         {
-            DialogResult r = MessageBox.Show(
-                "YouTube/Facebook/Drive download korte yt-dlp.exe lagbe, ekhon paoa jacche na.\n\n"
-                + "Official page theke yt-dlp.exe download kore GeoDownload.exe-r pashe rakho:\n"
-                + "https://github.com/yt-dlp/yt-dlp/releases\n\n"
-                + "Ekhon oi page khulba?",
-                "GeoDownload - yt-dlp lagbe", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-            if (r == DialogResult.Yes)
-                try { Process.Start("https://github.com/yt-dlp/yt-dlp/releases"); } catch { }
-            return false;
+            // First video download: fetch yt-dlp + ffmpeg automatically.
+            using (Form f = new Form())
+            {
+                f.Text = "GeoDownload - preparing video tools";
+                f.Size = new Size(420, 140);
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.FormBorderStyle = FormBorderStyle.FixedDialog;
+                f.ControlBox = false;
+                Label lab = new Label();
+                lab.Text = "Video download-er jonno dorkari tools download hocche...";
+                lab.Left = 16; lab.Top = 14; lab.Width = 380;
+                ProgressBar bar = new ProgressBar();
+                bar.Left = 16; bar.Top = 44; bar.Width = 380; bar.Height = 22;
+                f.Controls.Add(lab); f.Controls.Add(bar);
+                string error = null;
+                Thread t = new Thread(delegate()
+                {
+                    try
+                    {
+                        Util.EnsureVideoTools(delegate(string label, long done, long total)
+                        {
+                            try
+                            {
+                                f.BeginInvoke((MethodInvoker)delegate
+                                {
+                                    lab.Text = "Downloading " + label + "... "
+                                        + (done / 1048576) + " MB"
+                                        + (total > 0 ? " / " + (total / 1048576) + " MB" : "");
+                                    bar.Style = total > 0
+                                        ? ProgressBarStyle.Continuous
+                                        : ProgressBarStyle.Marquee;
+                                    if (total > 0) bar.Value = (int)(done * 100 / total);
+                                });
+                            }
+                            catch { }
+                        });
+                    }
+                    catch (Exception ex) { error = ex.Message; }
+                    try { f.BeginInvoke((MethodInvoker)delegate { f.Close(); }); } catch { }
+                });
+                t.IsBackground = true;
+                f.Shown += delegate { t.Start(); };
+                f.ShowDialog();
+                if (error != null)
+                {
+                    MessageBox.Show("Tools download holo na: " + error
+                        + "\nInternet check kore abar try koro.", "GeoDownload");
+                    return false;
+                }
+            }
         }
         if (!string.IsNullOrEmpty(quality)) it.YtFormat = quality;
         else
@@ -2910,25 +3585,86 @@ class MainForm : Form
     }
 
     public void AddUrl(string url, bool startNow, bool askFolder, string queue, string quality)
+    { AddUrl(url, startNow, askFolder, queue, quality, null, null); }
+
+    // Browser-captured download: filename/referrer come from Chrome's
+    // download item, so "download?id=123" still saves with the real name.
+    public void AddUrl(string url, bool startNow, bool askFolder, string queue, string quality,
+        string capturedName, string referrer, bool showFileInfo = false, long capturedSize = -1)
     {
         bool wasMms;
         url = Util.NormalizeMms((url ?? "").Trim(), out wasMms);
         string folder = cfg.SaveFolder;
         string name = Util.FileNameFromUrl(url);
+        if (!string.IsNullOrEmpty(capturedName))
+        {
+            string cn = Path.GetFileName(capturedName.Trim());
+            foreach (char c in Path.GetInvalidFileNameChars()) cn = cn.Replace(c, '_');
+            if (cn.Length > 0 && cn != "." && cn != "..") name = cn;
+        }
         if (cfg.UseCategories) folder = Path.Combine(folder, Util.CategoryFolder(name));
         DownloadItem it = new DownloadItem();
         it.Url = url.Trim();
         it.WasMms = wasMms;
+        it.Referrer = (referrer ?? "").Trim();
         it.FileName = name;
         it.SaveFolder = folder;
         if (it.Url.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase) || it.Url.ToLower().EndsWith(".torrent"))
         { try { Process.Start(it.Url); MessageBox.Show("Torrent/magnet link default torrent app-e khola hoyeche.", "GeoDownload"); } catch { MessageBox.Show("Torrent app paoa jayni. qBittorrent install kore abar try koro.", "GeoDownload"); } return; }
+        bool explicitStart = false;
+        if (showFileInfo)
+        {
+            // Browser-captured: IDM-like Download File Info first.
+            // Nothing is added or started until the user chooses.
+            foreach (DownloadItem ex in items)
+                if (ex.Url == it.Url && ex.Status != "Completed")
+                {
+                    ex.PauseRequested = false; ex.CancelRequested = false; ex.Status = "Queued";
+                    RefreshList();
+                    if (!suppressDuplicateMsg) MessageBox.Show("Same link resume hoyeche.", "GeoDownload");
+                    return;
+                }
+            bool isVideo = Util.IsVideoSite(it.Url);
+            string displayName = it.FileName;
+            string category = Util.CategoryFolder(it.FileName);
+            if (isVideo)
+            {
+                category = (!string.IsNullOrEmpty(quality) && quality == "Audio MP3")
+                    ? "Music" : "Video";
+                displayName = (it.Url.Contains("facebook") || it.Url.Contains("fb.watch")
+                    ? "Facebook video" : (it.Url.Contains("drive.google") || it.Url.Contains("docs.google")
+                    ? "Google Drive file" : "YouTube video"))
+                    + (string.IsNullOrEmpty(quality) ? "" : " (" + quality + ")");
+                if (cfg.UseCategories)
+                    it.SaveFolder = Path.Combine(cfg.SaveFolder, category);
+            }
+            Show(); WindowState = FormWindowState.Normal; Activate();
+            using (DownloadFileInfoDialog d = new DownloadFileInfoDialog(
+                it.Url, displayName, category, it.SaveFolder, cfg.SaveFolder,
+                capturedSize, it.Referrer, isVideo))
+            {
+                if (d.ShowDialog(this) != DialogResult.OK || d.Choice == "cancel")
+                    return; // Cancel: do not add, do not download.
+                string chosenName = d.NameBox.Text.Trim();
+                foreach (char c in Path.GetInvalidFileNameChars())
+                    chosenName = chosenName.Replace(c, '_');
+                if (chosenName.Length > 0) it.FileName = chosenName;
+                if (d.FolderBox.Text.Trim().Length > 0)
+                    it.SaveFolder = d.FolderBox.Text.Trim();
+                queue = d.QueueBox.SelectedItem.ToString();
+                explicitStart = d.Choice == "start";
+                startNow = explicitStart;
+            }
+            it.Total = capturedSize > 0 ? capturedSize : -1;
+        }
+        string chosenSaveFolder = it.SaveFolder;
         if (Util.IsVideoSite(it.Url) && !PrepareYtDlp(it, quality)) return;
+        if (showFileInfo) it.SaveFolder = chosenSaveFolder;
         it.SegmentCount = cfg.Segments;
         it.Queue = queue;
         finishActionDone = false;
         it.Status = startNow ? "Queued" : "Paused";
-        if (cfg.SchedulerEnabled && startNow && !SchedulerDue()) it.Status = "Scheduled";
+        if (cfg.SchedulerEnabled && startNow && !explicitStart && !SchedulerDue()) it.Status = "Scheduled";
 try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.GetExtension(it.FileName); int n=1; while(File.Exists(Path.Combine(it.SaveFolder,it.FileName))){ it.FileName=baseName+" ("+n+")"+extn; n++; } } catch { }
         foreach (DownloadItem ex in items) if (ex.Url == it.Url && ex.Status != "Completed") { ex.PauseRequested=false; ex.CancelRequested=false; ex.Status="Queued"; RefreshList(); if (!suppressDuplicateMsg) MessageBox.Show("Same link resume hoyeche.", "GeoDownload"); return; }
         items.Add(it);
@@ -3151,8 +3887,12 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
         string src = it.FinalPath; if (!File.Exists(src)) { MessageBox.Show("File paoa jayni.", "GeoDownload"); return; }
         string ext = Path.GetExtension(src).ToLower() == ".mp3" ? ".mp4" : ".mp3";
         string dst = Path.ChangeExtension(src, ext);
-        string ff = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffmpeg.exe");
-        if (!File.Exists(ff)) { MessageBox.Show("ffmpeg.exe GeoDownload.exe-r pashe lagbe.", "GeoDownload"); return; }
+        string ff = Util.FindFfmpeg();
+        if (ff == null)
+        {
+            try { Util.EnsureVideoTools(null); ff = Util.FindFfmpeg(); } catch { }
+            if (ff == null) { MessageBox.Show("ffmpeg download holo na. Internet check koro.", "GeoDownload"); return; }
+        }
         ProcessStartInfo psi = new ProcessStartInfo(ff, "-y -i \"" + src + "\" \"" + dst + "\"");
         psi.UseShellExecute = false; psi.CreateNoWindow = true;
         Process.Start(psi);
@@ -3182,6 +3922,8 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
     }
     void Tick()
     {
+        if (syncDirty && FirebaseSync.LoggedIn && !syncRunning
+            && (DateTime.Now - lastSyncPush).TotalSeconds > 10) SyncNow(false);
         // scheduler release (dial VPN first when configured)
         if (cfg.SchedulerEnabled && SchedulerDue())
         {
@@ -3723,8 +4465,197 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
         });
     }
 
+
+    void UpdateAccountMenu()
+    {
+        if (mnuAccountStatus != null)
+            mnuAccountStatus.Text = FirebaseSync.LoggedIn
+                ? "Logged in: " + FirebaseSync.Email : "Not logged in";
+    }
+
+    void ShowLogin()
+    {
+        using (LoginDialog d = new LoginDialog(FirebaseSync.Email))
+        {
+            if (d.ShowDialog(this) != DialogResult.OK) return;
+            string email = d.EmailBox.Text.Trim();
+            string pass = d.PassBox.Text;
+            string mode = d.Mode;
+            statusLabel.Text = "Account: please wait...";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err;
+                if (mode == "reset") err = FirebaseSync.SendOob("PASSWORD_RESET", email);
+                else err = FirebaseSync.Authenticate(
+                    mode == "register" ? "signUp" : "signInWithPassword", email, pass);
+                SafeUi(delegate
+                {
+                    UpdateAccountMenu();
+                    if (err != null) { MessageBox.Show(err, "GeoDownload Account"); return; }
+                    if (mode == "reset")
+                    {
+                        MessageBox.Show("Password reset email pathano hoyeche. Spam folder-o check koro.",
+                            "GeoDownload Account");
+                        return;
+                    }
+                    MessageBox.Show(mode == "register"
+                        ? "Account toiri hoyeche. Verification email pathano hoyeche (Spam folder check koro)."
+                        : "Login hoyeche: " + FirebaseSync.Email, "GeoDownload Account");
+                    SyncNow(true);
+                });
+            });
+        }
+    }
+
+    string BuildSyncPayload()
+    {
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\"app\":\"GeoDownload\",\"version\":\"").Append(Util.Version).Append("\",\"settings\":{");
+        sb.Append("\"speedLimitKB\":").Append(cfg.SpeedLimitKB)
+          .Append(",\"maxConcurrent\":").Append(cfg.MaxConcurrent)
+          .Append(",\"segments\":").Append(cfg.Segments)
+          .Append(",\"useCategories\":").Append(cfg.UseCategories ? "true" : "false")
+          .Append(",\"darkTheme\":").Append(cfg.DarkTheme ? "true" : "false")
+          .Append(",\"schedulerEnabled\":").Append(cfg.SchedulerEnabled ? "true" : "false")
+          .Append(",\"schedulerTime\":\"").Append(FirebaseSync.EscapeJson(cfg.SchedulerTime)).Append("\"")
+          .Append(",\"autoCatchExtensions\":\"").Append(FirebaseSync.EscapeJson(cfg.AutoCatchExtensions)).Append("\"")
+          .Append(",\"hiddenColumns\":\"").Append(FirebaseSync.EscapeJson(cfg.HiddenColumns)).Append("\"}");
+        sb.Append(",\"downloads\":[");
+        for (int i = 0; i < items.Count; i++)
+        {
+            DownloadItem x = items[i];
+            string st = x.Status;
+            if (st == "Downloading" || st == "Pausing") st = "Paused";
+            if (i > 0) sb.Append(",");
+            sb.Append("{\"url\":\"").Append(FirebaseSync.EscapeJson(x.Url))
+              .Append("\",\"fileName\":\"").Append(FirebaseSync.EscapeJson(x.FileName))
+              .Append("\",\"status\":\"").Append(FirebaseSync.EscapeJson(st))
+              .Append("\",\"queue\":\"").Append(FirebaseSync.EscapeJson(x.Queue))
+              .Append("\",\"total\":").Append(x.Total)
+              .Append(",\"isYtDlp\":").Append(x.IsYtDlp ? "true" : "false")
+              .Append(",\"ytFormat\":\"").Append(FirebaseSync.EscapeJson(x.YtFormat))
+              .Append("\",\"added\":\"").Append(x.Added.ToString("yyyy-MM-dd HH:mm")).Append("\"}");
+        }
+        sb.Append("]}");
+        return sb.ToString();
+    }
+
+    // Merge a pulled payload into the local list (UI thread). Downloads are
+    // matched by URL; nothing local is deleted. Settings apply only when the
+    // remote copy is newer than our last sync.
+    int MergeSyncPayload(string payload, long remoteAt)
+    {
+        int added = 0;
+        if (string.IsNullOrEmpty(payload)) return 0;
+        foreach (Match m in Regex.Matches(payload,
+            "\\{\"url\":\"((?:\\\\.|[^\"\\\\])*)\",\"fileName\":\"((?:\\\\.|[^\"\\\\])*)\",\"status\":\"([^\"]*)\",\"queue\":\"([^\"]*)\",\"total\":(-?\\d+),\"isYtDlp\":(true|false),\"ytFormat\":\"([^\"]*)\",\"added\":\"([^\"]*)\"\\}"))
+        {
+            string url = FirebaseSync.UnescapeJson(m.Groups[1].Value);
+            if (!Util.IsUrl(url)) continue;
+            bool dup = false;
+            foreach (DownloadItem x in items) if (x.Url == url) dup = true;
+            if (dup) continue;
+            DownloadItem it = new DownloadItem();
+            it.Url = url;
+            it.FileName = FirebaseSync.UnescapeJson(m.Groups[2].Value);
+            if (it.FileName.Length == 0) it.FileName = "download";
+            it.SaveFolder = cfg.SaveFolder;
+            it.Status = m.Groups[3].Value == "Completed" ? "Completed" : "Paused";
+            it.Queue = m.Groups[4].Value.Length > 0 ? m.Groups[4].Value : "Queue 1";
+            long.TryParse(m.Groups[5].Value, out it.Total);
+            it.IsYtDlp = m.Groups[6].Value == "true";
+            if (m.Groups[7].Value.Length > 0) it.YtFormat = m.Groups[7].Value;
+            DateTime dt;
+            if (DateTime.TryParse(m.Groups[8].Value, out dt)) it.Added = dt;
+            items.Add(it);
+            added++;
+        }
+        if (remoteAt > lastSyncAt)
+        {
+            Match sm = Regex.Match(payload, "\"settings\":\\{([^}]*)\\}");
+            if (sm.Success)
+            {
+                string g = sm.Groups[1].Value;
+                Match n;
+                n = Regex.Match(g, "\"speedLimitKB\":(\\d+)");
+                if (n.Success) int.TryParse(n.Groups[1].Value, out cfg.SpeedLimitKB);
+                n = Regex.Match(g, "\"maxConcurrent\":(\\d+)");
+                if (n.Success) int.TryParse(n.Groups[1].Value, out cfg.MaxConcurrent);
+                n = Regex.Match(g, "\"segments\":(\\d+)");
+                if (n.Success) int.TryParse(n.Groups[1].Value, out cfg.Segments);
+                cfg.UseCategories = g.Contains("\"useCategories\":true");
+                cfg.DarkTheme = g.Contains("\"darkTheme\":true");
+                cfg.SchedulerEnabled = g.Contains("\"schedulerEnabled\":true");
+                n = Regex.Match(g, "\"schedulerTime\":\"([^\"]*)\"");
+                if (n.Success && n.Groups[1].Value.Length > 0) cfg.SchedulerTime = n.Groups[1].Value;
+                n = Regex.Match(g, "\"autoCatchExtensions\":\"([^\"]*)\"");
+                if (n.Success) cfg.AutoCatchExtensions = n.Groups[1].Value;
+                n = Regex.Match(g, "\"hiddenColumns\":\"([^\"]*)\"");
+                if (n.Success) cfg.HiddenColumns = n.Groups[1].Value;
+                if (cfg.MaxConcurrent < 1) cfg.MaxConcurrent = 1;
+                if (cfg.MaxConcurrent > 5) cfg.MaxConcurrent = 5;
+                if (cfg.Segments < 1) cfg.Segments = 1;
+                if (cfg.Segments > 32) cfg.Segments = 32;
+                cfg.Save();
+                ApplyTheme();
+            }
+        }
+        if (added > 0) { SaveHistory(); RefreshList(); }
+        return added;
+    }
+
+    void SyncNow(bool showResult)
+    {
+        if (!FirebaseSync.LoggedIn)
+        {
+            if (showResult) ShowLogin();
+            return;
+        }
+        if (syncRunning) return;
+        syncRunning = true;
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            long remoteAt;
+            string payload = FirebaseSync.Pull(out remoteAt);
+            if (payload == null)
+            {
+                SafeUi(delegate
+                {
+                    syncRunning = false; UpdateAccountMenu();
+                    if (showResult) MessageBox.Show(
+                        FirebaseSync.LoggedIn ? "Sync holo na. Internet check kore abar try koro."
+                            : "Session sesh. Abar login koro.", "GeoDownload Account");
+                });
+                return;
+            }
+            SafeUi(delegate
+            {
+                int added = MergeSyncPayload(payload, remoteAt);
+                string mine = BuildSyncPayload();
+                long now = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    bool ok = FirebaseSync.Push(mine, now);
+                    SafeUi(delegate
+                    {
+                        syncRunning = false;
+                        if (ok) { syncDirty = false; lastSyncAt = now; lastSyncPush = DateTime.Now; }
+                        UpdateAccountMenu();
+                        statusLabel.Text = ok
+                            ? "Synced: " + FirebaseSync.Email + (added > 0 ? " (+" + added + " download)" : "")
+                            : "Sync holo na.";
+                        if (showResult && ok)
+                            MessageBox.Show("Sync hoyeche." + (added > 0
+                                ? " Onno PC theke " + added + " download esheche." : ""), "GeoDownload Account");
+                    });
+                });
+            });
+        });
+    }
+
     void SaveHistory()
     {
+        syncDirty = true;
         try
         {
             List<string> lines = new List<string>();
