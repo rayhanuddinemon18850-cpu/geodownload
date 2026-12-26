@@ -1,0 +1,50 @@
+name: Build and Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build GeoDownload.exe
+        shell: cmd
+        run: |
+          set CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe
+          "%CSC%" /nologo /target:winexe /out:GeoDownload.exe /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.dll /reference:System.IO.Compression.FileSystem.dll GeoDownload\GeoDownload.cs
+          if not exist GeoDownload.exe exit /b 1
+
+      - name: Zip Chrome extension
+        shell: pwsh
+        run: Compress-Archive -Path ChromeExtension\* -DestinationPath GeoDownload-ChromeExtension.zip -Force
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: geodownload
+          path: |
+            GeoDownload.exe
+            GeoDownload-ChromeExtension.zip
+
+      - name: Publish release
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.0.0' }}
+          name: GeoDownload ${{ github.ref_type == 'tag' && github.ref_name || 'v1.0.0' }}
+          body: |
+            GeoDownload for Windows plus the Chrome extension.
+
+            - GeoDownload.exe — Windows app, just run it
+            - GeoDownload-ChromeExtension.zip — unzip, then load unpacked in chrome://extensions (Developer mode)
+          files: |
+            GeoDownload.exe
+            GeoDownload-ChromeExtension.zip
