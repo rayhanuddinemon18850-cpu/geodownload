@@ -19,8 +19,9 @@ Get the latest Windows app and Chrome extension from the
 2. Unzip `GeoDownload-ChromeExtension.zip`.
 3. Open `chrome://extensions`, turn on **Developer mode**, click
    **Load unpacked**, and select the unzipped folder.
-4. Right-click any link or video → **Download with GeoDownload**, or use
-   the floating button on videos and the toolbar popup.
+4. Right-click any link or video → **Download with GeoDownload**, use
+   **Download ALL links with GeoDownload** for every download link on
+   the page, or use the floating button on videos and the toolbar popup.
 
 ## Features
 
@@ -31,7 +32,17 @@ Get the latest Windows app and Chrome extension from the
 - Site Grabber and batch (pattern) downloads
 - YouTube/Facebook video downloads via yt-dlp (quality selection)
 - FTP downloads, proxy settings, dark theme, English/Bangla UI
-- Auto-catch browser downloads from the extension (optional, off by default)
+- Auto-catch browser downloads from the extension
+- Download ALL links on a page from the extension popup or right-click menu
+- Clipboard link watching (optional, in Settings) with an add prompt
+- Drag and drop links or a .txt/.json/.csv list onto the app window;
+  drag a finished file out of the list to another folder
+- Import/export the download list as JSON, TXT, or CSV
+  (Downloads menu)
+- Optional Windows Defender antivirus scan after each download
+  (Settings, off by default)
+- Optional shutdown/log off when the queue finishes, with a
+  30-second countdown you can cancel (Settings or Downloads menu)
 
 ## YouTube / Facebook videos
 
