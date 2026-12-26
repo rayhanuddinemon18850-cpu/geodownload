@@ -29,6 +29,7 @@ class Settings
     public string ProxyPass = "";
     public bool DarkTheme = false;
     public bool AntivirusScan = false;
+    public bool ClipboardMonitor = true;
     public string FinishAction = "None"; // None, Shutdown, Logoff, OpenFile
     public string FinishFile = "";
     public string AutoCatchExtensions = ".zip,.rar,.7z,.exe,.msi,.mp4,.mkv,.mp3,.pdf,.iso,.apk,.dmg";
@@ -67,6 +68,7 @@ class Settings
                 else if (k == "ProxyPass") ProxyPass = v;
                 else if (k == "DarkTheme") DarkTheme = v == "1";
                 else if (k == "AntivirusScan") AntivirusScan = v == "1";
+                else if (k == "ClipboardMonitor") ClipboardMonitor = v == "1";
                 else if (k == "FinishAction") FinishAction = v;
                 else if (k == "FinishFile") FinishFile = v;
                 else if (k == "AutoCatchExtensions") AutoCatchExtensions = v;
@@ -105,6 +107,7 @@ class Settings
                 "ProxyPass=" + ProxyPass,
                 "DarkTheme=" + (DarkTheme ? "1" : "0"),
                 "AntivirusScan=" + (AntivirusScan ? "1" : "0"),
+                "ClipboardMonitor=" + (ClipboardMonitor ? "1" : "0"),
                 "FinishAction=" + FinishAction,
                 "FinishFile=" + FinishFile,
                 "AutoCatchExtensions=" + AutoCatchExtensions,
@@ -181,7 +184,7 @@ class Seg
 
 static class Util
 {
-    public const string Version = "3.4";
+    public const string Version = "3.5";
 
     public static string Human(long bytes)
     {
@@ -983,7 +986,7 @@ class SettingsDialog : Form
     public DateTimePicker TimePicker;
     public TextBox ProxyHostBox, ProxyUserBox, ProxyPassBox, FinishFileBox;
     public NumericUpDown ProxyPortBox;
-    public CheckBox DarkBox, AntivirusBox;
+    public CheckBox DarkBox, AntivirusBox, ClipboardBox;
     public ComboBox FinishActionBox;
     public TextBox AutoCatchBox, ExceptionsBox, UpdateUrlBox;
     public CheckBox ShowGrabberBox, ShowBatchBox, ShowSettingsBox;
@@ -1049,6 +1052,9 @@ class SettingsDialog : Form
         using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
             StartWindowsBox.Checked = key != null && key.GetValue("GeoDownload") != null;
         Controls.Add(StartWindowsBox);
+        ClipboardBox = new CheckBox(); ClipboardBox.Text = "Watch clipboard for download links";
+        ClipboardBox.Left = 310; ClipboardBox.Top = y; ClipboardBox.Width = 220; ClipboardBox.Checked = cfg.ClipboardMonitor;
+        Controls.Add(ClipboardBox);
 
         y += 36;
         l = new Label(); l.Text = "Proxy host (blank=off):"; l.Left = 12; l.Top = y; l.Width = 170;
@@ -1255,6 +1261,43 @@ class BatchDialog : Form
     }
 }
 
+class FinishCountdownDialog : Form
+{
+    int secondsLeft = 30;
+    Label msg;
+    System.Windows.Forms.Timer countTimer;
+    public FinishCountdownDialog(string action)
+    {
+        Text = "GeoDownload";
+        Width = 420; Height = 170;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false; MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterParent;
+        TopMost = true;
+        msg = new Label();
+        msg.Left = 16; msg.Top = 18; msg.Width = 380; msg.Height = 60;
+        string what = action == "Shutdown" ? "PC shutdown" : "log off";
+        msg.Text = "All downloads finished. " + what + " in " + secondsLeft + " seconds.";
+        Controls.Add(msg);
+        Button now = new Button(); now.Text = action == "Shutdown" ? "Shutdown now" : "Log off now";
+        now.Left = 120; now.Top = 92; now.Width = 130; now.DialogResult = DialogResult.OK;
+        Button cancel = new Button(); cancel.Text = "Cancel";
+        cancel.Left = 262; cancel.Top = 92; cancel.Width = 110; cancel.DialogResult = DialogResult.Cancel;
+        AcceptButton = cancel; CancelButton = cancel;
+        Controls.AddRange(new Control[] { now, cancel });
+        countTimer = new System.Windows.Forms.Timer();
+        countTimer.Interval = 1000;
+        countTimer.Tick += delegate
+        {
+            secondsLeft--;
+            if (secondsLeft <= 0) { countTimer.Stop(); DialogResult = DialogResult.OK; Close(); return; }
+            msg.Text = "All downloads finished. " + what + " in " + secondsLeft + " seconds.";
+        };
+        countTimer.Start();
+        FormClosed += delegate { countTimer.Stop(); };
+    }
+}
+
 class MainForm : Form
 {
     Settings cfg = new Settings();
@@ -1274,6 +1317,7 @@ class MainForm : Form
     TextBox searchBox;
     ComboBox queueFilter;
     bool finishActionDone = false;
+    bool suppressDuplicateMsg = false;
     HttpListener listener;
     volatile bool listenerRunning = false;
     ToolStripButton btnAdd, btnPause, btnResume, btnCancel, btnDelete, btnOpenFile, btnOpenFolder,
@@ -1390,6 +1434,12 @@ class MainForm : Form
         mnuDownloads.DropDownItems.Add("Move Down", null, delegate { DownloadItem x=Selected(); if(x!=null){int i=items.IndexOf(x); if(i>=0 && i<items.Count-1){items.RemoveAt(i); items.Insert(i+1,x);} RefreshList();} });
         mnuDownloads.DropDownItems.Add("Download First", null, delegate { DownloadItem x=Selected(); if(x!=null){items.Remove(x); items.Insert(0,x); if(x.Status=="Paused")x.Status="Queued"; RefreshList();} });
         mnuDownloads.DropDownItems.Add("Export History", null, delegate { SaveFileDialog d=new SaveFileDialog(); d.Filter="CSV|*.csv"; if(d.ShowDialog()==DialogResult.OK){ System.Text.StringBuilder sb=new System.Text.StringBuilder(); sb.AppendLine("Name,URL,Status,Size"); foreach(DownloadItem x in items) sb.AppendLine("\""+x.FileName+"\",\""+x.Url+"\","+x.Status+","+x.Total); File.WriteAllText(d.FileName, sb.ToString()); } });
+        mnuDownloads.DropDownItems.Add("Export Download List...", null, delegate { ExportDownloadList(); });
+        mnuDownloads.DropDownItems.Add("Import Download List...", null, delegate { ImportDownloadList(); });
+        ToolStripMenuItem mnuShutdown = new ToolStripMenuItem("Shutdown PC when all downloads finish");
+        mnuShutdown.Checked = cfg.FinishAction == "Shutdown";
+        mnuShutdown.Click += delegate { cfg.FinishAction = mnuShutdown.Checked ? "None" : "Shutdown"; mnuShutdown.Checked = cfg.FinishAction == "Shutdown"; finishActionDone = false; cfg.Save(); };
+        mnuDownloads.DropDownItems.Add(mnuShutdown);
         mnuDownloads.DropDownItems.Add("Lock File (Read-only)", null, delegate { DownloadItem x=Selected(); if(x!=null && File.Exists(x.FinalPath)) File.SetAttributes(x.FinalPath, FileAttributes.ReadOnly); });
         mnuDownloads.DropDownItems.Add("Unlock File", null, delegate { DownloadItem x=Selected(); if(x!=null && File.Exists(x.FinalPath)) File.SetAttributes(x.FinalPath, FileAttributes.Normal); });
         mnuDownloads.DropDownItems.Add("Clear History", null, delegate { items.RemoveAll(delegate(DownloadItem x){return x.Status=="Completed"||x.Status=="Error"||x.Status=="Cancelled";}); SaveHistory(); RefreshList(); });
@@ -1568,6 +1618,27 @@ class MainForm : Form
             cfg.Save();
         };
 
+        AllowDrop = true;
+        DragEnter += OnDragEnter;
+        DragDrop += OnDragDrop;
+        list.AllowDrop = true;
+        list.DragEnter += OnDragEnter;
+        list.DragDrop += OnDragDrop;
+        catTree.AllowDrop = true;
+        catTree.DragEnter += OnDragEnter;
+        catTree.DragDrop += OnDragDrop;
+        list.ItemDrag += delegate(object snd, ItemDragEventArgs e)
+        {
+            DownloadItem it = Selected();
+            if (it != null && File.Exists(it.FinalPath))
+            {
+                System.Collections.Specialized.StringCollection files = new System.Collections.Specialized.StringCollection();
+                files.Add(it.FinalPath);
+                DataObject data = new DataObject();
+                data.SetFileDropList(files);
+                list.DoDragDrop(data, DragDropEffects.Copy);
+            }
+        };
         LoadHistory();
         ApplyTheme();
         ApplyToolbar();
@@ -1816,6 +1887,22 @@ class MainForm : Form
                         + "\",\"autoCatchExtensions\":" + JsonArray(cfg.AutoCatchExtensions)
                         + ",\"siteExceptions\":" + JsonArray(cfg.SiteExceptions) + "}";
                 }
+                else if (reqPath == "/addmany")
+                {
+                    string body = "";
+                    if (ctx.Request.HasEntityBody)
+                        using (StreamReader r = new StreamReader(ctx.Request.InputStream, Encoding.UTF8)) body = r.ReadToEnd();
+                    List<string> urls = ExtractUrls(body);
+                    int added = 0;
+                    foreach (string u in urls)
+                    {
+                        string uu = u;
+                        SafeUi(delegate { suppressDuplicateMsg = true; try { AddUrl(uu, true, false, "Queue 1", "Best MP4"); } finally { suppressDuplicateMsg = false; } });
+                        added++;
+                    }
+                    if (added > 0) SafeUi(delegate { Show(); WindowState = FormWindowState.Normal; });
+                    reply = "{\"ok\":" + (added > 0 ? "true" : "false") + ",\"count\":" + added + "}";
+                }
                 else
                 {
                     string url = ctx.Request.QueryString["url"];
@@ -1870,6 +1957,19 @@ class MainForm : Form
             if (q1 >= 0 && q2 > q1) return body.Substring(q1 + 1, q2 - q1 - 1).Replace("\\/", "/");
         }
         return null;
+    }
+
+    List<string> ExtractUrls(string body)
+    {
+        List<string> urls = new List<string>();
+        if (string.IsNullOrEmpty(body)) return urls;
+        foreach (Match m in Regex.Matches(body, "https?://[^\\s\\\"<>]+|ftp://[^\\s\\\"<>]+"))
+        {
+            string u = m.Value.TrimEnd('.', ',', ')', ']', ';').Replace("\\/", "/");
+            if (Util.IsUrl(u) && !urls.Contains(u)) urls.Add(u);
+            if (urls.Count >= 200) break;
+        }
+        return urls;
     }
 
     // ---- download management ----
@@ -1931,7 +2031,7 @@ class MainForm : Form
         it.Status = startNow ? "Queued" : "Paused";
         if (cfg.SchedulerEnabled && startNow && !SchedulerDue()) it.Status = "Scheduled";
 try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.GetExtension(it.FileName); int n=1; while(File.Exists(Path.Combine(it.SaveFolder,it.FileName))){ it.FileName=baseName+" ("+n+")"+extn; n++; } } catch { }
-        foreach (DownloadItem ex in items) if (ex.Url == it.Url && ex.Status != "Completed") { ex.PauseRequested=false; ex.CancelRequested=false; ex.Status="Queued"; RefreshList(); MessageBox.Show("Same link resume hoyeche.", "GeoDownload"); return; }
+        foreach (DownloadItem ex in items) if (ex.Url == it.Url && ex.Status != "Completed") { ex.PauseRequested=false; ex.CancelRequested=false; ex.Status="Queued"; RefreshList(); if (!suppressDuplicateMsg) MessageBox.Show("Same link resume hoyeche.", "GeoDownload"); return; }
         items.Add(it);
         SaveHistory();
         RefreshList();
@@ -1972,7 +2072,7 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
             it.Status = d.StartNowBox.Checked ? "Queued" : "Paused";
             if (cfg.SchedulerEnabled && d.StartNowBox.Checked && !SchedulerDue()) it.Status = "Scheduled";
     try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.GetExtension(it.FileName); int n=1; while(File.Exists(Path.Combine(it.SaveFolder,it.FileName))){ it.FileName=baseName+" ("+n+")"+extn; n++; } } catch { }
-        foreach (DownloadItem ex in items) if (ex.Url == it.Url && ex.Status != "Completed") { ex.PauseRequested=false; ex.CancelRequested=false; ex.Status="Queued"; RefreshList(); MessageBox.Show("Same link resume hoyeche.", "GeoDownload"); return; }
+        foreach (DownloadItem ex in items) if (ex.Url == it.Url && ex.Status != "Completed") { ex.PauseRequested=false; ex.CancelRequested=false; ex.Status="Queued"; RefreshList(); if (!suppressDuplicateMsg) MessageBox.Show("Same link resume hoyeche.", "GeoDownload"); return; }
         items.Add(it);
             SaveHistory();
             RefreshList();
@@ -2068,6 +2168,7 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
             cfg.ProxyPass = d.ProxyPassBox.Text;
             cfg.DarkTheme = d.DarkBox.Checked;
             cfg.AntivirusScan = d.AntivirusBox.Checked;
+            cfg.ClipboardMonitor = d.ClipboardBox.Checked;
             cfg.FinishAction = d.FinishActionBox.SelectedItem.ToString();
             cfg.FinishFile = d.FinishFileBox.Text.Trim();
             cfg.AutoCatchExtensions = d.AutoCatchBox.Text.Trim();
@@ -2166,23 +2267,37 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
 
     void CheckClipboard()
     {
+        if (!cfg.ClipboardMonitor) return;
         try
         {
             if (!Clipboard.ContainsText()) return;
             string text = Clipboard.GetText().Trim();
             if (text == lastClipboard) return;
             lastClipboard = text;
-            if (!Util.IsUrl(text)) return;
-            foreach (DownloadItem it in items) if (it.Url == text) return;
-            string ext = Path.GetExtension(Util.FileNameFromUrl(text)).ToLowerInvariant();
+            List<string> found = ExtractUrls(text);
+            List<string> fresh = new List<string>();
             string[] known = new string[] { ".zip", ".rar", ".7z", ".exe", ".msi", ".mp4", ".mkv", ".mp3", ".pdf", ".iso", ".apk" };
-            bool isFile = false;
-            foreach (string e in known) if (ext == e) isFile = true;
-            if (!isFile && !Util.IsVideoSite(text)) return;
+            foreach (string u in found)
+            {
+                bool dup = false;
+                foreach (DownloadItem it in items) if (it.Url == u) dup = true;
+                if (dup) continue;
+                string ext = Path.GetExtension(Util.FileNameFromUrl(u)).ToLowerInvariant();
+                bool isFile = false;
+                foreach (string e in known) if (ext == e) isFile = true;
+                if (isFile || Util.IsVideoSite(u)) fresh.Add(u);
+            }
+            if (fresh.Count == 0) return;
             tray.ShowBalloonTip(4000, "GeoDownload", "Download link paoa geche. Click kore add koro.", ToolTipIcon.Info);
-            DialogResult r = MessageBox.Show("Clipboard-e download link ache:\n" + text + "\n\nGeoDownload-e add korba?",
+            string preview = fresh.Count == 1 ? fresh[0] : fresh.Count + " download links";
+            DialogResult r = MessageBox.Show("Clipboard-e download link ache:\n" + preview + "\n\nGeoDownload-e add korba?",
                 "GeoDownload", MessageBoxButtons.YesNo);
-            if (r == DialogResult.Yes) AddUrl(text, true, false);
+            if (r == DialogResult.Yes)
+            {
+                suppressDuplicateMsg = true;
+                try { foreach (string u in fresh) AddUrl(u, true, false); }
+                finally { suppressDuplicateMsg = false; }
+            }
         }
         catch { }
     }
@@ -2298,9 +2413,8 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
         {
             try
             {
-                string mp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-                    @"Windows Defender\MpCmdRun.exe");
-                if (!File.Exists(mp) || !File.Exists(it.FinalPath)) return;
+                string mp = FindMpCmdRun();
+                if (mp == null || !File.Exists(it.FinalPath)) return;
                 ProcessStartInfo psi = new ProcessStartInfo(mp,
                     "-Scan -ScanType 3 -File \"" + it.FinalPath + "\"");
                 psi.CreateNoWindow = true;
@@ -2319,6 +2433,40 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
         });
     }
 
+    static string FindMpCmdRun()
+    {
+        string[] roots = new string[] {
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+        };
+        foreach (string root in roots)
+        {
+            try
+            {
+                string cand = Path.Combine(root, @"Windows Defender\MpCmdRun.exe");
+                if (File.Exists(cand)) return cand;
+            }
+            catch { }
+        }
+        try
+        {
+            string platform = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                @"Microsoft\Windows Defender\Platform");
+            if (Directory.Exists(platform))
+            {
+                string[] dirs = Directory.GetDirectories(platform);
+                Array.Sort(dirs);
+                for (int i = dirs.Length - 1; i >= 0; i--)
+                {
+                    string cand = Path.Combine(dirs[i], "MpCmdRun.exe");
+                    if (File.Exists(cand)) return cand;
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
     void CheckQueueFinished()
     {
         if (finishActionDone || cfg.FinishAction == "None") return;
@@ -2332,16 +2480,128 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
             try { if (cfg.FinishFile.Length > 0) Process.Start(cfg.FinishFile); } catch { }
             return;
         }
-        DialogResult r = MessageBox.Show(
-            "Sob download sesh. Ekhon " + (action == "Shutdown" ? "PC shutdown" : "log off") + " korba?",
-            "GeoDownload", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-        if (r != DialogResult.Yes) return;
+        using (FinishCountdownDialog d = new FinishCountdownDialog(action))
+        {
+            if (d.ShowDialog(this) != DialogResult.OK) return;
+        }
         try
         {
-            if (action == "Shutdown") Process.Start("shutdown.exe", "/s /t 30");
+            if (action == "Shutdown") Process.Start("shutdown.exe", "/s /t 0");
             else if (action == "Logoff") Process.Start("shutdown.exe", "/l");
         }
         catch { }
+    }
+
+    void OnDragEnter(object sender, DragEventArgs e)
+    {
+        if (e.Data.GetDataPresent(DataFormats.FileDrop) || e.Data.GetDataPresent(DataFormats.Text)
+            || e.Data.GetDataPresent("UniformResourceLocator") || e.Data.GetDataPresent(DataFormats.Html))
+            e.Effect = DragDropEffects.Copy;
+        else e.Effect = DragDropEffects.None;
+    }
+
+    void OnDragDrop(object sender, DragEventArgs e)
+    {
+        try
+        {
+            int added = 0;
+            suppressDuplicateMsg = true;
+            try
+            {
+                if (e.Data.GetDataPresent(DataFormats.FileDrop))
+                {
+                    foreach (string path in (string[])e.Data.GetData(DataFormats.FileDrop))
+                    {
+                        string ext = Path.GetExtension(path).ToLowerInvariant();
+                        if (ext == ".txt" || ext == ".json" || ext == ".csv" || ext == ".url")
+                            added += ImportUrlsFromFile(path);
+                    }
+                }
+                string text = "";
+                if (e.Data.GetDataPresent("UniformResourceLocator"))
+                {
+                    object o = e.Data.GetData("UniformResourceLocator");
+                    if (o is string) text = (string)o;
+                    else if (o is System.IO.MemoryStream)
+                        text = Encoding.Default.GetString(((System.IO.MemoryStream)o).ToArray()).TrimEnd('\0');
+                }
+                if (text.Length == 0 && e.Data.GetDataPresent(DataFormats.Text))
+                    text = (string)e.Data.GetData(DataFormats.Text);
+                foreach (string u in ExtractUrls(text)) { AddUrl(u, true, false, "Queue 1", "Best MP4"); added++; }
+            }
+            finally { suppressDuplicateMsg = false; }
+            if (added > 0) tray.ShowBalloonTip(3000, "GeoDownload", added + " download(s) added.", ToolTipIcon.Info);
+        }
+        catch { }
+    }
+
+    static string JsonEscape(string v)
+    {
+        return (v ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n");
+    }
+
+    void ExportDownloadList()
+    {
+        using (SaveFileDialog d = new SaveFileDialog())
+        {
+            d.Filter = "JSON list|*.json|Text list|*.txt|CSV list|*.csv";
+            d.FileName = "geodownload-list.json";
+            if (d.ShowDialog(this) != DialogResult.OK) return;
+            string ext = Path.GetExtension(d.FileName).ToLowerInvariant();
+            StringBuilder sb = new StringBuilder();
+            if (ext == ".json")
+            {
+                sb.AppendLine("{\"app\":\"GeoDownload\",\"version\":\"" + Util.Version + "\",\"downloads\":[");
+                for (int i = 0; i < items.Count; i++)
+                {
+                    DownloadItem x = items[i];
+                    sb.Append(" {\"url\":\"" + JsonEscape(x.Url) + "\",\"fileName\":\"" + JsonEscape(x.FileName)
+                        + "\",\"status\":\"" + JsonEscape(x.Status) + "\",\"queue\":\"" + JsonEscape(x.Queue) + "\"}");
+                    sb.AppendLine(i < items.Count - 1 ? "," : "");
+                }
+                sb.AppendLine("]}");
+            }
+            else if (ext == ".csv")
+            {
+                sb.AppendLine("FileName,URL,Status,Queue");
+                foreach (DownloadItem x in items)
+                    sb.AppendLine("\"" + x.FileName.Replace("\"", "\"\"") + "\",\"" + x.Url.Replace("\"", "\"\"") + "\"," + x.Status + "," + x.Queue);
+            }
+            else foreach (DownloadItem x in items) sb.AppendLine(x.Url);
+            File.WriteAllText(d.FileName, sb.ToString(), Encoding.UTF8);
+            MessageBox.Show(items.Count + " download(s) exported.", "GeoDownload");
+        }
+    }
+
+    int ImportUrlsFromFile(string path)
+    {
+        int added = 0;
+        try
+        {
+            string text = File.ReadAllText(path);
+            foreach (string u in ExtractUrls(text))
+            {
+                bool dup = false;
+                foreach (DownloadItem x in items) if (x.Url == u && x.Status != "Completed") dup = true;
+                if (!dup) { AddUrl(u, true, false, "Queue 1", "Best MP4"); added++; }
+            }
+        }
+        catch { }
+        return added;
+    }
+
+    void ImportDownloadList()
+    {
+        using (OpenFileDialog d = new OpenFileDialog())
+        {
+            d.Filter = "Download list (*.json;*.txt;*.csv)|*.json;*.txt;*.csv|All files|*.*";
+            if (d.ShowDialog(this) != DialogResult.OK) return;
+            suppressDuplicateMsg = true;
+            int added;
+            try { added = ImportUrlsFromFile(d.FileName); }
+            finally { suppressDuplicateMsg = false; }
+            MessageBox.Show(added + " download(s) imported.", "GeoDownload");
+        }
     }
 
     void RefreshLink()
@@ -2522,7 +2782,7 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
                 if (it.Status == "Completed" && File.Exists(it.FinalPath))
                     it.Downloaded = new FileInfo(it.FinalPath).Length;
         try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.GetExtension(it.FileName); int n=1; while(File.Exists(Path.Combine(it.SaveFolder,it.FileName))){ it.FileName=baseName+" ("+n+")"+extn; n++; } } catch { }
-        foreach (DownloadItem ex in items) if (ex.Url == it.Url && ex.Status != "Completed") { ex.PauseRequested=false; ex.CancelRequested=false; ex.Status="Queued"; RefreshList(); MessageBox.Show("Same link resume hoyeche.", "GeoDownload"); return; }
+        foreach (DownloadItem ex in items) if (ex.Url == it.Url && ex.Status != "Completed") { ex.PauseRequested=false; ex.CancelRequested=false; ex.Status="Queued"; RefreshList(); if (!suppressDuplicateMsg) MessageBox.Show("Same link resume hoyeche.", "GeoDownload"); return; }
         items.Add(it);
             }
         }
