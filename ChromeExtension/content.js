@@ -1,5 +1,5 @@
 // GeoDownload floating "Download this video" button over HTML5 video.
-// Original code, classic light-gray desktop style: small button at the
+// Original code, IDM-style blue panel: small rounded bar at the
 // video's top-right, click expands a quality list. Shadow DOM so page
 // CSS cannot restyle it. Follows the hovered video when there is one
 // (Facebook feed / watch / reels have many), else the largest visible
@@ -65,6 +65,7 @@
   var lastMove = Date.now(); // last activity; auto-hide after ~3s idle
   var hoveringPanel = false; // mouse is on the button itself: keep visible
   var shownVideo = null;     // video the panel last appeared for
+  var shownAt = 0;           // when panel appeared: full opacity 8s, then dim
   var hookedVideos = (typeof WeakSet !== "undefined") ? new WeakSet() : null;
 
   // ---------- build (once; rebuilt if the page removes it) ----------
@@ -80,28 +81,34 @@
       "<style>" +
       ":host{all:initial}" +
       "*{box-sizing:border-box}" +
-      ".wrap{position:relative;display:inline-block;pointer-events:auto;opacity:.94;filter:drop-shadow(0 2px 6px rgba(0,0,0,.35));" +
-      "font:11px Tahoma,'Segoe UI',Verdana,sans-serif;color:#111;" +
+      ".wrap{position:relative;display:inline-block;pointer-events:auto;opacity:1;transition:opacity .3s ease;filter:drop-shadow(0 2px 6px rgba(0,0,0,.35));" +
+      "font:10px Tahoma,'Segoe UI',Verdana,sans-serif;color:#111;" +
       "-webkit-user-select:none;user-select:none}" +
-      ".bar{display:flex;align-items:stretch;gap:2px}" +
-      "button{font:11px Tahoma,'Segoe UI',Verdana,sans-serif;color:#111;" +
-      "background:linear-gradient(#ffffff,#ececec 45%,#dddddd);" +
-      "border:1px solid #7a7a7a;border-radius:3px;cursor:pointer;" +
-      "box-shadow:inset 1px 1px 0 #ffffff,inset -1px -1px 0 #c4c4c4," +
-      "2px 2px 4px rgba(0,0,0,.35);padding:0}" +
-      "button:hover{background:linear-gradient(#ffffff,#f4f4f4 45%,#e6e6e6);" +
-      "border-color:#4a4a4a}" +
-      "button:active{background:#dcdcdc;" +
-      "box-shadow:inset 1px 1px 2px rgba(0,0,0,.25)}" +
-      ".main{display:flex;align-items:center;gap:5px;height:22px;" +
-      "padding:0 8px;white-space:nowrap}" +
-      ".dl-arrow{font-size:11px;line-height:1;color:#1c5fb8;font-weight:bold}" +
-      ".caret{width:0;height:0;border-left:4px solid transparent;" +
-      "border-right:4px solid transparent;border-top:5px solid #333;" +
-      "margin-left:1px}" +
-      ".ctl{width:18px;height:22px;font-size:11px;line-height:1;" +
-      "display:flex;align-items:center;justify-content:center}" +
-      ".menu{position:absolute;right:0;top:24px;min-width:150px;" +
+      ".bar{display:flex;align-items:center;gap:0;height:20px;padding:0 2px 0 4px;"+
+      "background:linear-gradient(#5b9bd5,#2e75b6 48%,#1f5c9e);"+
+      "border:1px solid #174a7c;border-radius:5px;"+
+      "box-shadow:inset 0 1px 0 rgba(255,255,255,.55),0 2px 5px rgba(0,0,0,.4)}"+
+      "button{font:10px Tahoma,'Segoe UI',Verdana,sans-serif;color:#fff;"+
+      "background:transparent;border:0;border-radius:3px;cursor:pointer;padding:0}"+
+      "button:hover{background:rgba(255,255,255,.18)}"+
+      "button:active{background:rgba(0,0,0,.18)}"+
+      ".main{display:flex;align-items:center;gap:4px;height:18px;"+
+      "padding:0 5px 0 1px;white-space:nowrap;font-weight:bold;"+
+      "text-shadow:0 1px 1px rgba(0,0,0,.45)}"+
+      ".play{width:13px;height:13px;border-radius:50%;flex:0 0 13px;"+
+      "background:radial-gradient(circle at 35% 30%,#b6e388,#57a639 60%,#357a1e);"+
+      "border:1px solid #2c6419;box-shadow:inset 0 1px 0 rgba(255,255,255,.7);"+
+      "display:flex;align-items:center;justify-content:center}"+
+      ".play i{width:0;height:0;border-left:5px solid #fff;"+
+      "border-top:4px solid transparent;border-bottom:4px solid transparent;"+
+      "margin-left:2px;filter:drop-shadow(0 1px 1px rgba(0,0,0,.4))}"+
+      ".caret{width:0;height:0;border-left:4px solid transparent;"+
+      "border-right:4px solid transparent;border-top:5px solid #fff;"+
+      "margin-left:1px}"+
+      ".ctl{width:15px;height:16px;font-size:11px;font-weight:bold;line-height:1;"+
+      "display:flex;align-items:center;justify-content:center;"+
+      "text-shadow:0 1px 1px rgba(0,0,0,.45)}"+
+      ".menu{position:absolute;right:0;top:22px;min-width:150px;" +
       "background:#f7f7f7;border:1px solid #7a7a7a;border-radius:2px;" +
       "box-shadow:3px 3px 6px rgba(0,0,0,.35),inset 1px 1px 0 #ffffff;" +
       "padding:2px;display:none}" +
@@ -115,22 +122,23 @@
       ".item:active{background:#25579f;color:#fff;box-shadow:none}" +
       ".sep{height:0;border-top:1px solid #c8c8c8;" +
       "border-bottom:1px solid #ffffff;margin:2px 1px}" +
-      ".status{position:absolute;right:0;top:24px;white-space:nowrap;" +
+      ".status{position:absolute;right:0;top:22px;white-space:nowrap;" +
       "background:#ffffe1;border:1px solid #7a7a7a;border-radius:2px;" +
       "box-shadow:2px 2px 4px rgba(0,0,0,.3);padding:4px 8px;display:none}" +
-      ".mini{height:22px;padding:0 7px;display:none;align-items:center;" +
-      "gap:3px;white-space:nowrap}" +
+      ".mini{height:20px;padding:0 6px;display:none;align-items:center;" +
+      "gap:5px;white-space:nowrap;font-weight:bold;" +
+      "background:linear-gradient(#5b9bd5,#2e75b6 48%,#1f5c9e);" +
+      "border:1px solid #174a7c;border-radius:5px}" +
       "</style>" +
       "<div class='wrap' id='wrap'>" +
       "  <div class='bar' id='bar'>" +
       "    <button class='main' id='mainBtn' title='Download this video with GeoDownload'>" +
-      "      <span class='dl-arrow'>&#8595;</span><span>Download this video</span>" +
-      "      <span class='caret'></span></button>" +
-      "    <button class='ctl' id='minBtn' title='Minimize'>&#8211;</button>" +
+      "      <span class='play'><i></i></span><span>Download this video</span>" +
+      "      </button>" +
       "    <button class='ctl' id='closeBtn' title='Hide button on this page'>&#215;</button>" +
       "  </div>" +
       "  <button class='mini' id='miniBtn' title='GeoDownload: download this video'>" +
-      "    <span class='dl-arrow'>&#8595;</span><span>GeoDownload</span></button>" +
+      "    <span class='play'><i></i></span><span>GeoDownload</span></button>" +
       "  <div class='menu' id='menu'></div>" +
       "  <div class='status' id='status'></div>" +
       "</div>";
@@ -151,17 +159,13 @@
       menu.className = expanded ? "menu open" : "menu";
       if (expanded) { hideStatus(); loadFormats(); }
     });
-    shadow.getElementById("minBtn").addEventListener("click", function (e) {
-      e.preventDefault(); e.stopPropagation();
-      state = "minimized"; expanded = false; place();
-    });
     shadow.getElementById("closeBtn").addEventListener("click", function (e) {
       e.preventDefault(); e.stopPropagation();
       state = "closed"; expanded = false; place();
     });
     miniBtn.addEventListener("click", function (e) {
       e.preventDefault(); e.stopPropagation();
-      state = "open"; place();
+      state = "open"; shownAt = Date.now(); place();
     });
 
     // Keep clicks on the panel from reaching the page (play/pause
@@ -173,7 +177,7 @@
         host.addEventListener(ev, function (e) { e.stopPropagation(); });
       });
     host.addEventListener("mouseenter", function () {
-      hoveringPanel = true; lastMove = Date.now();
+      hoveringPanel = true; lastMove = Date.now(); queuePlace();
     });
     host.addEventListener("mouseleave", function () {
       hoveringPanel = false; lastMove = Date.now(); queuePlace();
@@ -387,12 +391,15 @@
     if (!picked) { host.style.display = "none"; currentVideo = null; shownVideo = null; return; }
     // A video that just loaded / started playing (new pick) shows the
     // button even without a mouse move; it then auto-hides when idle.
-    if (picked.video !== shownVideo) { shownVideo = picked.video; lastMove = Date.now(); }
+    if (picked.video !== shownVideo) { shownVideo = picked.video; lastMove = Date.now(); shownAt = Date.now(); }
     currentVideo = picked.video;
     var statusShown = statusEl && statusEl.style.display === "block";
-    if (!expanded && !statusShown && !hoveringPanel && Date.now() - lastMove > 3000) {
-      host.style.display = "none"; return;
-    }
+    // Full opacity for the first 8 seconds after appearing, then
+    // 60% while the mouse is not over the button; hover (or an open
+    // quality menu / status) brings it back to 100%.
+    wrap.style.opacity =
+      (hoveringPanel || expanded || statusShown ||
+       Date.now() - shownAt < 8000) ? "1" : "0.6";
     var r = picked.rect;
 
     bar.style.display = state === "open" ? "flex" : "none";

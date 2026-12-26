@@ -1,4 +1,4 @@
-// GeoDownload Helper v3.9 - original IDM-like browser integration
+// GeoDownload Helper v4.0 - original IDM-like browser integration
 // Works in Chrome and Microsoft Edge (same extension, load unpacked).
 const ENDPOINT = "http://127.0.0.1:8765/add";
 const ADDMANY_ENDPOINT = "http://127.0.0.1:8765/addmany";
@@ -87,10 +87,14 @@ async function restoreBadge() {
   }
 }
 
-async function sendToApp(url, quality, quiet) {
+async function sendToApp(url, quality, quiet, extra) {
+  extra = extra || {};
   try {
     const payload = { url };
     if (quality) payload.quality = quality;
+    if (extra.referrer) payload.referrer = extra.referrer;
+    if (extra.filename) payload.filename = extra.filename;
+    if (extra.size && extra.size > 0) payload.size = String(extra.size);
     const res = await fetchTimeout(ENDPOINT, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -105,6 +109,12 @@ async function sendToApp(url, quality, quiet) {
     if (!quiet) notify("GeoDownload", "App rejected the link.");
     return false;
   } catch (e) {
+    // Auto-capture must never cancel the browser download on a guess:
+    // only a real HTTP accept from the app counts as success there.
+    if (extra.noProtocol) {
+      if (!quiet) notify("GeoDownload", "GeoDownload app khula nai, tai browser diyei download hocche.");
+      return false;
+    }
     // App not open: launch it via geodownload:// protocol (registered by app)
     try {
       const proto = "geodownload://add?url=" + encodeURIComponent(url) + (quality ? "&quality=" + encodeURIComponent(quality) : "");
@@ -255,14 +265,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 });
 
-// Auto-catch: ON by default, popup toggle to disable. Types/exceptions from
-// app /settings. Browser download cancelled only after app accepts.
+// Auto-catch (IDM style): ON by default, popup toggle to disable.
+// Clicking a download link/button on ANY site: Chrome starts the
+// download, we pause it at once, hand the URL (+referrer+filename)
+// to the app, and cancel Chrome's copy only after the app accepts.
+// If the app is closed / rejects, Chrome's download is resumed, so
+// the file is never lost. Alt+click skips capture for one download;
+// site exceptions from app /settings are left to the browser.
 chrome.downloads.onCreated.addListener(async (item) => {
+  let paused = false;
+  const resume = async () => {
+    if (!paused) return;
+    paused = false;
+    try { await chrome.downloads.resume(item.id); } catch (e) {}
+  };
   try {
-    const { autoCatch, quality } = await chrome.storage.local.get({ autoCatch: true, quality: "Best" });
-    if (!autoCatch) return;
     const url = item.finalUrl || item.url;
     if (!url || !/^https?:\/\//i.test(url)) return;
+    if (item.state === "complete") return; // tiny file already done
+    // Chrome Web Store / extension installs stay with Chrome.
+    if ((item.mime || "").includes("x-chrome-extension")) return;
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      if (host === "chrome.google.com" || host === "chromewebstore.google.com") return;
+    } catch (e) {}
+    // Pause first so a fast download cannot finish (duplicate) while
+    // we check settings / ask the app.
+    try { await chrome.downloads.pause(item.id); paused = true; } catch (e) {}
+    const { autoCatch, quality } = await chrome.storage.local.get({ autoCatch: true, quality: "Best" });
+    if (!autoCatch) { await resume(); return; }
     // Alt+click skip: leave this one to the browser.
     const skip = await chrome.storage.local.get({ skipNext: [] });
     const now = Date.now();
@@ -271,16 +302,24 @@ chrome.downloads.onCreated.addListener(async (item) => {
     if (skipIdx >= 0) {
       skipList.splice(skipIdx, 1);
       await chrome.storage.local.set({ skipNext: skipList });
+      await resume();
       return;
     }
     const settings = await getSettings();
-    if (isExcepted(url, settings.siteExceptions)) return;
-    // Sob site thekei auto GeoDownload diye download hobe
-    const ext = extOf(url) || extOf(item.filename || "");
-    const ok = await sendToApp(url, quality || undefined);
+    if (isExcepted(url, settings.siteExceptions)) { await resume(); return; }
+    const filename = item.filename ? item.filename.split(/[\\/]/).pop() : "";
+    const ok = await sendToApp(url, quality || undefined, false, {
+      noProtocol: true,
+      referrer: item.referrer || "",
+      filename,
+      size: item.totalBytes || 0
+    });
     if (ok) {
+      paused = false; // cancelling, not resuming
       try { await chrome.downloads.cancel(item.id); } catch (e) {}
       try { await chrome.downloads.erase({ id: item.id }); } catch (e) {}
+    } else {
+      await resume();
     }
-  } catch (e) {}
+  } catch (e) { await resume(); }
 });
