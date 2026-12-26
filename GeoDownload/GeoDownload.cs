@@ -12,6 +12,7 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using System.Runtime.InteropServices;
 
 // GeoDownload - original download manager (segmented, pause/resume, queue)
 class Settings
@@ -40,7 +41,15 @@ class Settings
     public string Language = "English"; // English thakbe
     public bool DownloadSubtitles = true;
     public bool FinishSound = true;
-    public string UpdateUrl = "https://example.com/geodownload-version.txt";
+    public string UpdateUrl = "https://api.github.com/repos/rayhanuddinemon18850-cpu/geodownload/releases/latest";
+    public string TempFolder = "";       // blank = parts beside the final file
+    public bool KeepServerDate = false;  // set file time from Last-Modified
+    public int DataLimitMB = 0;          // 0 = off; pause when today's usage reaches it
+    public string VpnConnection = "";    // Windows VPN connection name (rasdial before scheduler start)
+    public bool PhoneSend = false;       // LAN /phone endpoint, off by default
+    public string PhoneCode = "";        // pairing code required for /phone
+    public string HiddenColumns = "";    // comma-separated column names hidden in the list
+    public int AutoRetryCount = 3;       // automatic retries after an error (0 = off)
 
     public string IniPath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GeoDownload.ini"); } }
 
@@ -80,13 +89,27 @@ class Settings
                 else if (k == "UpdateUrl") UpdateUrl = v;
                 else if (k == "DownloadSubtitles") DownloadSubtitles = v == "1";
                 else if (k == "FinishSound") FinishSound = v == "1";
+                else if (k == "TempFolder") TempFolder = v;
+                else if (k == "KeepServerDate") KeepServerDate = v == "1";
+                else if (k == "DataLimitMB") int.TryParse(v, out DataLimitMB);
+                else if (k == "VpnConnection") VpnConnection = v;
+                else if (k == "PhoneSend") PhoneSend = v == "1";
+                else if (k == "PhoneCode") PhoneCode = v;
+                else if (k == "HiddenColumns") HiddenColumns = v;
+                else if (k == "AutoRetryCount") int.TryParse(v, out AutoRetryCount);
             }
         }
         catch { }
         if (MaxConcurrent < 1) MaxConcurrent = 1;
         if (MaxConcurrent > 5) MaxConcurrent = 5;
         if (Segments < 1) Segments = 1;
-        if (Segments > 16) Segments = 16;
+        if (Segments > 32) Segments = 32;
+        if (DataLimitMB < 0) DataLimitMB = 0;
+        if (AutoRetryCount < 0) AutoRetryCount = 0;
+        if (AutoRetryCount > 20) AutoRetryCount = 20;
+        // Migrate the old placeholder update URL to the GitHub releases API.
+        if (UpdateUrl == "https://example.com/geodownload-version.txt")
+            UpdateUrl = "https://api.github.com/repos/rayhanuddinemon18850-cpu/geodownload/releases/latest";
     }
 
     public void Save()
@@ -118,7 +141,15 @@ class Settings
                 "Language=" + Language,
                 "UpdateUrl=" + UpdateUrl,
                 "DownloadSubtitles=" + (DownloadSubtitles ? "1" : "0"),
-                "FinishSound=" + (FinishSound ? "1" : "0")
+                "FinishSound=" + (FinishSound ? "1" : "0"),
+                "TempFolder=" + TempFolder,
+                "KeepServerDate=" + (KeepServerDate ? "1" : "0"),
+                "DataLimitMB=" + DataLimitMB,
+                "VpnConnection=" + VpnConnection,
+                "PhoneSend=" + (PhoneSend ? "1" : "0"),
+                "PhoneCode=" + PhoneCode,
+                "HiddenColumns=" + HiddenColumns,
+                "AutoRetryCount=" + AutoRetryCount
             });
         }
         catch { }
@@ -153,10 +184,30 @@ class DownloadItem
     public string ChecksumResult = "";
     public List<Seg> Segs = new List<Seg>();
     public object SegLock = new object();
+    public List<string> Mirrors = new List<string>(); // fallback URLs, tried in order
+    public int MirrorIndex = 0;
+    public int RetryCount = 0;
+    public DateTime ServerDate = DateTime.MinValue; // Last-Modified from the server
+    public string TempFolder = ""; // set from Settings when the download starts
+    public bool WasMms = false;
 
     public string FinalPath { get { return Path.Combine(SaveFolder, FileName); } }
-    public string StatePath { get { return FinalPath + ".gstate"; } }
-    public string PartPath(int i) { return FinalPath + ".part" + i; }
+    // Parts/state live in TempFolder when set (stable hash avoids name
+    // clashes between same-named files from different folders), else
+    // beside the final file as before.
+    string PartBase
+    {
+        get
+        {
+            if (string.IsNullOrEmpty(TempFolder)) return FinalPath;
+            uint h = 2166136261;
+            string key = FinalPath.ToLowerInvariant();
+            foreach (char c in key) { h ^= c; h *= 16777619; }
+            return Path.Combine(TempFolder, FileName + "." + h.ToString("x8"));
+        }
+    }
+    public string StatePath { get { return PartBase + ".gstate"; } }
+    public string PartPath(int i) { return PartBase + ".part" + i; }
 
     public int Percent
     {
@@ -184,7 +235,7 @@ class Seg
 
 static class Util
 {
-    public const string Version = "3.5";
+    public const string Version = "3.6";
 
     public static string Human(long bytes)
     {
@@ -279,7 +330,162 @@ static class Util
         text = text.Trim();
         return text.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
             || text.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
-            || text.StartsWith("ftp://", StringComparison.OrdinalIgnoreCase);
+            || text.StartsWith("ftp://", StringComparison.OrdinalIgnoreCase)
+            || text.StartsWith("mms://", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // mms:// is not supported directly; many MMS servers also answer
+    // plain HTTP on the same address, so try that and fail clearly.
+    public static string NormalizeMms(string url, out bool wasMms)
+    {
+        wasMms = false;
+        if (url != null && url.Trim().StartsWith("mms://", StringComparison.OrdinalIgnoreCase))
+        {
+            wasMms = true;
+            return "http://" + url.Trim().Substring(6);
+        }
+        return url;
+    }
+
+    // ---- data usage log: "yyyy-MM-dd<TAB>bytes" per completed download ----
+    public static string UsagePath
+    {
+        get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GeoDownload-usage.log"); }
+    }
+    static object usageLock = new object();
+
+    public static void RecordUsage(long bytes)
+    {
+        if (bytes <= 0) return;
+        try
+        {
+            lock (usageLock)
+                File.AppendAllText(UsagePath,
+                    DateTime.Now.ToString("yyyy-MM-dd") + "\t" + bytes + "\r\n");
+        }
+        catch { }
+    }
+
+    // key = "yyyy-MM-dd" (byDay) or "yyyy-MM" (monthly totals)
+    public static Dictionary<string, long> ReadUsage(bool byDay)
+    {
+        Dictionary<string, long> map = new Dictionary<string, long>();
+        try
+        {
+            if (!File.Exists(UsagePath)) return map;
+            foreach (string line in File.ReadAllLines(UsagePath))
+            {
+                string[] p = line.Split('\t');
+                if (p.Length < 2 || p[0].Length < 10) continue;
+                long b;
+                if (!long.TryParse(p[1], out b)) continue;
+                string key = byDay ? p[0].Substring(0, 10) : p[0].Substring(0, 7);
+                long cur;
+                map.TryGetValue(key, out cur);
+                map[key] = cur + b;
+            }
+        }
+        catch { }
+        return map;
+    }
+
+    public static long UsageToday()
+    {
+        long v;
+        ReadUsage(true).TryGetValue(DateTime.Now.ToString("yyyy-MM-dd"), out v);
+        return v;
+    }
+}
+
+// Site logins in Windows Credential Manager (target "GeoDownload:<host>").
+// Passwords are never written to GeoDownload.ini.
+static class CredentialStore
+{
+    const uint CRED_TYPE_GENERIC = 1;
+    const uint CRED_PERSIST_LOCAL_MACHINE = 2;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct CREDENTIAL
+    {
+        public uint Flags;
+        public uint Type;
+        public IntPtr TargetName;
+        public IntPtr Comment;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+        public uint CredentialBlobSize;
+        public IntPtr CredentialBlob;
+        public uint Persist;
+        public uint AttributeCount;
+        public IntPtr Attributes;
+        public IntPtr TargetAlias;
+        public IntPtr UserName;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CredWrite(ref CREDENTIAL credential, uint flags);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CredRead(string target, uint type, uint flags, out IntPtr credential);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CredDelete(string target, uint type, uint flags);
+    [DllImport("advapi32.dll")]
+    static extern void CredFree(IntPtr buffer);
+
+    static string Target(string host) { return "GeoDownload:" + (host ?? "").Trim().ToLowerInvariant(); }
+
+    public static bool Save(string host, string user, string pass)
+    {
+        if (string.IsNullOrEmpty(host)) return false;
+        IntPtr blob = IntPtr.Zero;
+        try
+        {
+            byte[] bytes = Encoding.Unicode.GetBytes(pass ?? "");
+            blob = Marshal.AllocHGlobal(Math.Max(1, bytes.Length));
+            if (bytes.Length > 0) Marshal.Copy(bytes, 0, blob, bytes.Length);
+            CREDENTIAL cred = new CREDENTIAL();
+            cred.Type = CRED_TYPE_GENERIC;
+            cred.TargetName = Marshal.StringToHGlobalUni(Target(host));
+            cred.CredentialBlobSize = (uint)bytes.Length;
+            cred.CredentialBlob = blob;
+            cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
+            cred.UserName = Marshal.StringToHGlobalUni(user ?? "");
+            try { return CredWrite(ref cred, 0); }
+            finally
+            {
+                Marshal.FreeHGlobal(cred.TargetName);
+                Marshal.FreeHGlobal(cred.UserName);
+            }
+        }
+        catch { return false; }
+        finally { if (blob != IntPtr.Zero) Marshal.FreeHGlobal(blob); }
+    }
+
+    public static bool Read(string host, out string user, out string pass)
+    {
+        user = ""; pass = "";
+        if (string.IsNullOrEmpty(host)) return false;
+        IntPtr ptr = IntPtr.Zero;
+        try
+        {
+            if (!CredRead(Target(host), CRED_TYPE_GENERIC, 0, out ptr) || ptr == IntPtr.Zero)
+                return false;
+            CREDENTIAL cred = (CREDENTIAL)Marshal.PtrToStructure(ptr, typeof(CREDENTIAL));
+            user = cred.UserName != IntPtr.Zero ? Marshal.PtrToStringUni(cred.UserName) : "";
+            if (cred.CredentialBlob != IntPtr.Zero && cred.CredentialBlobSize > 0)
+            {
+                byte[] bytes = new byte[cred.CredentialBlobSize];
+                Marshal.Copy(cred.CredentialBlob, bytes, 0, bytes.Length);
+                pass = Encoding.Unicode.GetString(bytes);
+            }
+            return true;
+        }
+        catch { return false; }
+        finally { if (ptr != IntPtr.Zero) CredFree(ptr); }
+    }
+
+    public static bool Delete(string host)
+    {
+        try { return CredDelete(Target(host), CRED_TYPE_GENERIC, 0); }
+        catch { return false; }
     }
 }
 
@@ -301,12 +507,28 @@ class DownloadEngine
         try
         {
             Uri uri = new Uri(url);
+            string user = null, pass = "";
             if (!string.IsNullOrEmpty(uri.UserInfo))
             {
                 string ui = Uri.UnescapeDataString(uri.UserInfo);
                 int c = ui.IndexOf(':');
-                if (c >= 0) req.Credentials = new NetworkCredential(ui.Substring(0, c), ui.Substring(c + 1));
-                else req.Credentials = new NetworkCredential(ui, "");
+                if (c >= 0) { user = ui.Substring(0, c); pass = ui.Substring(c + 1); }
+                else user = ui;
+            }
+            else
+            {
+                // Saved site login (Windows Credential Manager), if any.
+                string savedUser, savedPass;
+                if (CredentialStore.Read(uri.Host, out savedUser, out savedPass)
+                    && !string.IsNullOrEmpty(savedUser))
+                { user = savedUser; pass = savedPass; }
+            }
+            if (!string.IsNullOrEmpty(user))
+            {
+                req.Credentials = new NetworkCredential(user, pass);
+                req.PreAuthenticate = true;
+                req.Headers["Authorization"] = "Basic "
+                    + Convert.ToBase64String(Encoding.UTF8.GetBytes(user + ":" + pass));
             }
         }
         catch { }
@@ -331,6 +553,7 @@ class DownloadEngine
         try
         {
             Directory.CreateDirectory(it.SaveFolder);
+            if (!string.IsNullOrEmpty(it.TempFolder)) Directory.CreateDirectory(it.TempFolder);
             List<string> lines = new List<string>();
             lines.Add("Url=" + it.Url);
             lines.Add("Total=" + it.Total);
@@ -379,6 +602,7 @@ class DownloadEngine
         req.AddRange(0, 0);
         using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
         {
+            try { if (resp.LastModified != DateTime.MinValue) it.ServerDate = resp.LastModified; } catch { }
             string cr = resp.Headers["Content-Range"];
             if (resp.StatusCode == HttpStatusCode.PartialContent && cr != null && cr.Contains("/"))
             {
@@ -406,6 +630,7 @@ class DownloadEngine
 
     public void Start(DownloadItem it)
     {
+        it.TempFolder = Cfg.TempFolder ?? "";
         it.LastTry = DateTime.Now;
         it.PauseRequested = false;
         it.CancelRequested = false;
@@ -586,6 +811,11 @@ class DownloadEngine
             if (OnError != null) OnError(it);
             return;
         }
+        if (Cfg.KeepServerDate && it.ServerDate != DateTime.MinValue)
+            try { if (File.Exists(it.FinalPath)) File.SetLastWriteTime(it.FinalPath, it.ServerDate); } catch { }
+        long usedBytes = it.Total > 0 ? it.Total : it.Downloaded;
+        try { if (File.Exists(it.FinalPath)) usedBytes = new FileInfo(it.FinalPath).Length; } catch { }
+        Util.RecordUsage(usedBytes);
         it.Status = "Completed";
         if (OnComplete != null) OnComplete(it);
     }
@@ -595,6 +825,7 @@ class DownloadEngine
         try
         {
             Directory.CreateDirectory(it.SaveFolder);
+            if (!string.IsNullOrEmpty(it.TempFolder)) Directory.CreateDirectory(it.TempFolder);
             it.SegmentCount = 1;
             string part = it.PartPath(0);
             long have = File.Exists(part) ? new FileInfo(part).Length : 0;
@@ -607,7 +838,10 @@ class DownloadEngine
                 ApplyProxy(sizeReq);
                 SetFtpCred(sizeReq, it.Url);
                 using (FtpWebResponse r = (FtpWebResponse)sizeReq.GetResponse())
+                {
                     if (r.ContentLength > 0) it.Total = r.ContentLength;
+                    try { if (r.LastModified != DateTime.MinValue) it.ServerDate = r.LastModified; } catch { }
+                }
             }
             catch { }
             if (it.Total > 0 && have >= it.Total) { Merge(it); FinishItem(it); return; }
@@ -678,11 +912,46 @@ class DownloadEngine
         catch { }
     }
 
+    // Mirror fallback: on error, try the next mirror URL from scratch.
     void Run(DownloadItem it)
+    {
+        while (true)
+        {
+            try { RunOnce(it); return; }
+            catch (Exception ex)
+            {
+                it.ActiveThreads = 0;
+                if (it.PauseRequested) { it.Status = "Paused"; return; }
+                if (it.CancelRequested) { it.Status = "Cancelled"; return; }
+                if (it.MirrorIndex < it.Mirrors.Count)
+                {
+                    it.Url = it.Mirrors[it.MirrorIndex];
+                    it.MirrorIndex++;
+                    it.Error = "Trying mirror " + it.MirrorIndex + ": " + it.Url;
+                    it.Segs.Clear();
+                    it.Total = -1;
+                    it.Downloaded = 0;
+                    it.AcceptRanges = false;
+                    DeleteParts(it);
+                    continue;
+                }
+                it.Status = "Error";
+                it.Error = it.WasMms
+                    ? "MMS stream could not be downloaded over HTTP (" + ex.Message
+                      + "). Direct MMS protocol is not supported."
+                    : ex.Message;
+                if (OnError != null) OnError(it);
+                return;
+            }
+        }
+    }
+
+    void RunOnce(DownloadItem it)
     {
         try
         {
             Directory.CreateDirectory(it.SaveFolder);
+            if (!string.IsNullOrEmpty(it.TempFolder)) Directory.CreateDirectory(it.TempFolder);
             it.Segs.Clear();
             if (!LoadState(it)) Probe(it);
             if (it.Total <= 0) it.AcceptRanges = false;
@@ -753,17 +1022,10 @@ class DownloadEngine
             Merge(it);
             FinishItem(it);
         }
-        catch (Exception ex)
+        catch
         {
             it.ActiveThreads = 0;
-            if (it.PauseRequested) it.Status = "Paused";
-            else if (it.CancelRequested) it.Status = "Cancelled";
-            else
-            {
-                it.Status = "Error";
-                it.Error = ex.Message;
-                if (OnError != null) OnError(it);
-            }
+            throw; // handled by Run() (mirror fallback / error status)
         }
     }
 
@@ -841,6 +1103,7 @@ class DownloadEngine
             req.AddRange(have);
         using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
         {
+            try { if (resp.LastModified != DateTime.MinValue) it.ServerDate = resp.LastModified; } catch { }
             if (have > 0 && resp.StatusCode != HttpStatusCode.PartialContent)
             {
                 Interlocked.Add(ref it.Downloaded, -have);
@@ -888,6 +1151,7 @@ class DownloadEngine
         if (ordered.Count == 0)
             for (int i = 0; i < it.SegmentCount; i++) ordered.Add(new Seg(i, i, i));
         ordered.Sort(delegate(Seg a, Seg b) { return a.Start.CompareTo(b.Start); });
+        Directory.CreateDirectory(it.SaveFolder);
         string tmp = it.FinalPath + ".merging";
         using (FileStream outFs = new FileStream(tmp, FileMode.Create, FileAccess.Write))
         {
@@ -930,10 +1194,11 @@ class AddUrlDialog : Form
     public CheckBox StartNowBox;
     public ComboBox QueueBox;
     public TextBox ChecksumBox;
+    public TextBox MirrorsBox;
     public AddUrlDialog(string url, string folder)
     {
         Text = "Add Download - GeoDownload";
-        Width = 560; Height = 340;
+        Width = 560; Height = 380;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false; MinimizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
@@ -969,9 +1234,14 @@ class AddUrlDialog : Form
         Label l6 = new Label(); l6.Text = "Optional SHA256/MD5 - seshe miliye dekhbe";
         l6.Left = 100; l6.Top = 212; l6.Width = 400;
         Controls.AddRange(new Control[] { l5, ChecksumBox, l6 });
-        Button ok = new Button(); ok.Text = "Download"; ok.Left = 350; ok.Top = 245; ok.Width = 90;
+        Label l7 = new Label(); l7.Text = "Mirrors:"; l7.Left = 12; l7.Top = 244; l7.Width = 80;
+        MirrorsBox = new TextBox(); MirrorsBox.Left = 100; MirrorsBox.Top = 240; MirrorsBox.Width = 430;
+        Label l8 = new Label(); l8.Text = "Optional fallback URLs, comma separated - tried if the main link fails";
+        l8.Left = 100; l8.Top = 266; l8.Width = 430;
+        Controls.AddRange(new Control[] { l7, MirrorsBox, l8 });
+        Button ok = new Button(); ok.Text = "Download"; ok.Left = 350; ok.Top = 292; ok.Width = 90;
         ok.DialogResult = DialogResult.OK;
-        Button cancel = new Button(); cancel.Text = "Cancel"; cancel.Left = 448; cancel.Top = 245; cancel.Width = 82;
+        Button cancel = new Button(); cancel.Text = "Cancel"; cancel.Left = 448; cancel.Top = 292; cancel.Width = 82;
         cancel.DialogResult = DialogResult.Cancel;
         AcceptButton = ok; CancelButton = cancel;
         Controls.AddRange(new Control[] { l1, UrlBox, l2, NameBox, l3, FolderBox, browse, StartNowBox, ok, cancel });
@@ -991,11 +1261,15 @@ class SettingsDialog : Form
     public TextBox AutoCatchBox, ExceptionsBox, UpdateUrlBox;
     public CheckBox ShowGrabberBox, ShowBatchBox, ShowSettingsBox;
     public ComboBox LanguageBox;
+    public TextBox TempFolderBox, VpnBox, PhoneCodeBox;
+    public CheckBox KeepServerDateBox, PhoneSendBox;
+    public NumericUpDown DataLimitBox, AutoRetryBox;
 
     public SettingsDialog(Settings cfg)
     {
         Text = "Settings - GeoDownload";
-        Width = 560; Height = 820;
+        Width = 560; Height = 860;
+        AutoScroll = true;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false; MinimizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
@@ -1029,7 +1303,7 @@ class SettingsDialog : Form
         y += 36;
         l = new Label(); l.Text = "Segments per file:"; l.Left = 12; l.Top = y; l.Width = 170;
         SegmentsBox = new NumericUpDown(); SegmentsBox.Left = 200; SegmentsBox.Top = y - 2; SegmentsBox.Width = 100;
-        SegmentsBox.Minimum = 1; SegmentsBox.Maximum = 16; SegmentsBox.Value = cfg.Segments;
+        SegmentsBox.Minimum = 1; SegmentsBox.Maximum = 32; SegmentsBox.Value = Math.Max(1, Math.Min(32, cfg.Segments));
         Controls.AddRange(new Control[] { l, SegmentsBox });
 
         y += 40;
@@ -1122,12 +1396,103 @@ class SettingsDialog : Form
         upd.Click += delegate { MainForm.CheckForUpdates(UpdateUrlBox.Text.Trim(), true); };
         Label ver = new Label(); ver.Text = "Version " + Util.Version; ver.Left = 370; ver.Top = y + 4; ver.Width = 120;
         Controls.AddRange(new Control[] { upd, ver });
-        Button ok = new Button(); ok.Text = "Save"; ok.Left = 356; ok.Top = 740; ok.Width = 85;
+
+        y += 40;
+        l = new Label(); l.Text = "Temp folder (blank=off):"; l.Left = 12; l.Top = y; l.Width = 170;
+        TempFolderBox = new TextBox(); TempFolderBox.Left = 200; TempFolderBox.Top = y - 2; TempFolderBox.Width = 300;
+        TempFolderBox.Text = cfg.TempFolder;
+        Controls.AddRange(new Control[] { l, TempFolderBox });
+        y += 34;
+        KeepServerDateBox = new CheckBox(); KeepServerDateBox.Text = "Keep server file date (Last-Modified)";
+        KeepServerDateBox.Left = 12; KeepServerDateBox.Top = y; KeepServerDateBox.Width = 300;
+        KeepServerDateBox.Checked = cfg.KeepServerDate;
+        Controls.Add(KeepServerDateBox);
+        y += 34;
+        l = new Label(); l.Text = "Daily data limit MB (0=off):"; l.Left = 12; l.Top = y; l.Width = 180;
+        DataLimitBox = new NumericUpDown(); DataLimitBox.Left = 200; DataLimitBox.Top = y - 2; DataLimitBox.Width = 100;
+        DataLimitBox.Minimum = 0; DataLimitBox.Maximum = 1048576; DataLimitBox.Value = cfg.DataLimitMB;
+        Label dlNote = new Label(); dlNote.Text = "Downloads pause when today's usage reaches it";
+        dlNote.Left = 310; dlNote.Top = y; dlNote.Width = 220;
+        Controls.AddRange(new Control[] { l, DataLimitBox, dlNote });
+        y += 34;
+        l = new Label(); l.Text = "Auto-retry on error (times):"; l.Left = 12; l.Top = y; l.Width = 180;
+        AutoRetryBox = new NumericUpDown(); AutoRetryBox.Left = 200; AutoRetryBox.Top = y - 2; AutoRetryBox.Width = 100;
+        AutoRetryBox.Minimum = 0; AutoRetryBox.Maximum = 20; AutoRetryBox.Value = cfg.AutoRetryCount;
+        Controls.AddRange(new Control[] { l, AutoRetryBox });
+        y += 34;
+        l = new Label(); l.Text = "VPN connection (scheduler):"; l.Left = 12; l.Top = y; l.Width = 180;
+        VpnBox = new TextBox(); VpnBox.Left = 200; VpnBox.Top = y - 2; VpnBox.Width = 300;
+        VpnBox.Text = cfg.VpnConnection;
+        Controls.AddRange(new Control[] { l, VpnBox });
+        y += 34;
+        PhoneSendBox = new CheckBox(); PhoneSendBox.Text = "Allow phone to send links (LAN, pairing code needed)";
+        PhoneSendBox.Left = 12; PhoneSendBox.Top = y; PhoneSendBox.Width = 420;
+        PhoneSendBox.Checked = cfg.PhoneSend;
+        Controls.Add(PhoneSendBox);
+        y += 32;
+        l = new Label(); l.Text = "Phone pairing code:"; l.Left = 12; l.Top = y; l.Width = 170;
+        PhoneCodeBox = new TextBox(); PhoneCodeBox.Left = 200; PhoneCodeBox.Top = y - 2; PhoneCodeBox.Width = 180;
+        PhoneCodeBox.Text = cfg.PhoneCode;
+        Label phNote = new Label(); phNote.Text = "Phone opens http://PC-IP:8765/phone?code=CODE&url=LINK";
+        phNote.Left = 200; phNote.Top = y + 24; phNote.Width = 340;
+        Controls.AddRange(new Control[] { l, PhoneCodeBox, phNote });
+        y += 64;
+        Button ok = new Button(); ok.Text = "Save"; ok.Left = 356; ok.Top = y; ok.Width = 85;
         ok.DialogResult = DialogResult.OK;
-        Button cancel = new Button(); cancel.Text = "Cancel"; cancel.Left = 451; cancel.Top = 740; cancel.Width = 85;
+        Button cancel = new Button(); cancel.Text = "Cancel"; cancel.Left = 451; cancel.Top = y; cancel.Width = 85;
         cancel.DialogResult = DialogResult.Cancel;
         AcceptButton = ok; CancelButton = cancel;
         Controls.AddRange(new Control[] { ok, cancel });
+    }
+}
+
+// Save/delete a site login in Windows Credential Manager.
+// The password is never stored in GeoDownload.ini.
+class SiteLoginsDialog : Form
+{
+    public TextBox HostBox, UserBox, PassBox;
+    public SiteLoginsDialog(string host)
+    {
+        Text = "Site Logins - GeoDownload";
+        Width = 460; Height = 280;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false; MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterParent;
+        Label l1 = new Label(); l1.Text = "Site host:"; l1.Left = 12; l1.Top = 16; l1.Width = 90;
+        HostBox = new TextBox(); HostBox.Left = 110; HostBox.Top = 14; HostBox.Width = 320; HostBox.Text = host ?? "";
+        Label l2 = new Label(); l2.Text = "Username:"; l2.Left = 12; l2.Top = 52; l2.Width = 90;
+        UserBox = new TextBox(); UserBox.Left = 110; UserBox.Top = 50; UserBox.Width = 320;
+        Label l3 = new Label(); l3.Text = "Password:"; l3.Left = 12; l3.Top = 88; l3.Width = 90;
+        PassBox = new TextBox(); PassBox.Left = 110; PassBox.Top = 86; PassBox.Width = 320;
+        PassBox.UseSystemPasswordChar = true;
+        Label note = new Label();
+        note.Text = "Saved in Windows Credential Manager (target GeoDownload:<host>),"
+            + " never in the settings file. Used automatically for downloads from this host.";
+        note.Left = 12; note.Top = 122; note.Width = 430; note.Height = 36;
+        Button save = new Button(); save.Text = "Save login"; save.Left = 110; save.Top = 172; save.Width = 110;
+        save.Click += delegate
+        {
+            string h = HostBox.Text.Trim().ToLowerInvariant();
+            if (h.Length == 0 || UserBox.Text.Trim().Length == 0)
+            { MessageBox.Show("Host and username are required.", "GeoDownload"); return; }
+            bool ok = CredentialStore.Save(h, UserBox.Text.Trim(), PassBox.Text);
+            MessageBox.Show(ok ? "Login saved for " + h + "." : "Could not save the login.",
+                "GeoDownload");
+            if (ok) PassBox.Text = "";
+        };
+        Button del = new Button(); del.Text = "Delete login"; del.Left = 230; del.Top = 172; del.Width = 110;
+        del.Click += delegate
+        {
+            string h = HostBox.Text.Trim().ToLowerInvariant();
+            if (h.Length == 0) { MessageBox.Show("Type the host first.", "GeoDownload"); return; }
+            bool ok = CredentialStore.Delete(h);
+            MessageBox.Show(ok ? "Login deleted for " + h + "." : "No saved login found for " + h + ".",
+                "GeoDownload");
+        };
+        Button close = new Button(); close.Text = "Close"; close.Left = 350; close.Top = 172; close.Width = 80;
+        close.DialogResult = DialogResult.Cancel;
+        CancelButton = close;
+        Controls.AddRange(new Control[] { l1, HostBox, l2, UserBox, l3, PassBox, note, save, del, close });
     }
 }
 
@@ -1323,6 +1688,13 @@ class MainForm : Form
     ToolStripButton btnAdd, btnPause, btnResume, btnCancel, btnDelete, btnOpenFile, btnOpenFolder,
         btnSettings, btnGrabber, btnBatch, btnRefresh, btnUpdates, btnStopAll, btnScheduler, btnTell;
     Label searchLabel, queueLabel;
+    int sortColumn = -1;
+    bool sortAscending = true;
+    string vpnDialedFor = "";
+    string dataLimitNotifiedFor = "";
+    static readonly string[] ColumnNames = new string[] {
+        "File Name", "Size", "Status", "Time Left", "Transfer Rate", "Progress", "Last Try Date", "Checksum" };
+    static readonly int[] ColumnWidths = new int[] { 260, 90, 130, 85, 110, 150, 120, 110 };
 
     string HistoryPath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "GeoDownload-history.txt"); } }
 
@@ -1331,17 +1703,117 @@ class MainForm : Form
     {
         ServicePointManager.DefaultConnectionLimit = 64;
         try { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12; } catch { }
+
+        // Native Messaging host mode (Chrome/Edge): length-prefixed JSON
+        // on stdin/stdout, forwards {url} to the running app. No window.
+        foreach (string a in args)
+            if (a == "--native-host") { RunNativeHost(); return; }
+
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+
+        string addUrl = null, addFolder = null;
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (a == "--help" || a == "-h" || a == "/?")
+            {
+                MessageBox.Show(
+                    "GeoDownload " + Util.Version + "\r\n\r\n"
+                    + "Usage:\r\n"
+                    + "  GeoDownload.exe                      Open the app\r\n"
+                    + "  GeoDownload.exe <url>                Add a download\r\n"
+                    + "  GeoDownload.exe --add <url> [--folder <dir>]\r\n"
+                    + "                                       Add a download to a folder\r\n"
+                    + "  GeoDownload.exe --portable           Portable mode (settings/history\r\n"
+                    + "                                       are always kept beside the exe)\r\n"
+                    + "  GeoDownload.exe --native-host        Chrome/Edge Native Messaging host\r\n"
+                    + "  GeoDownload.exe --help               This help",
+                    "GeoDownload - Help");
+                return;
+            }
+            else if (a == "--add" && i + 1 < args.Length) addUrl = args[++i];
+            else if (a == "--folder" && i + 1 < args.Length) addFolder = args[++i];
+            else if (a == "--portable") { /* ini/history beside exe: already the behaviour */ }
+            else if (a.StartsWith("geodownload://", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    Uri u = new Uri(a);
+                    foreach (string part in u.Query.TrimStart('?').Split('&'))
+                    {
+                        string[] kv = part.Split(new char[] { '=' }, 2);
+                        if (kv.Length == 2 && kv[0] == "url") addUrl = Uri.UnescapeDataString(kv[1]);
+                    }
+                }
+                catch { }
+            }
+            else if (Util.IsUrl(a)) addUrl = a;
+        }
+
         try { RegistryKey k = Registry.CurrentUser.CreateSubKey("Software\\Classes\\geodownload"); k.SetValue("", "URL:GeoDownload"); k.SetValue("URL Protocol", ""); RegistryKey c = k.CreateSubKey("shell\\open\\command"); c.SetValue("", "\"" + Application.ExecutablePath + "\" \"%1\""); c.Close(); k.Close(); } catch { }
         MainForm f = new MainForm();
-        if (args.Length > 0) {
-            string a = args[0];
-            if (a.StartsWith("geodownload://", StringComparison.OrdinalIgnoreCase)) {
-                try { Uri u = new Uri(a); string q = u.Query.TrimStart('?'); foreach (string part in q.Split('&')) { string[] kv = part.Split(new char[]{'='},2); if (kv.Length==2 && kv[0]=="url") f.AddUrl(Uri.UnescapeDataString(kv[1]), true, false, "Queue 1", null); } } catch { }
-            } else if (Util.IsUrl(a)) f.AddUrl(a, true, false);
+        if (!string.IsNullOrEmpty(addUrl))
+        {
+            if (!string.IsNullOrEmpty(addFolder)) f.AddUrlToFolder(addUrl, addFolder);
+            else f.AddUrl(addUrl, true, false);
         }
         Application.Run(f);
+    }
+
+    // Chrome/Edge Native Messaging: 4-byte little-endian length + JSON.
+    static void RunNativeHost()
+    {
+        try
+        {
+            Stream input = Console.OpenStandardInput();
+            Stream output = Console.OpenStandardOutput();
+            byte[] lenBuf = new byte[4];
+            while (true)
+            {
+                int got = 0;
+                while (got < 4)
+                {
+                    int r = input.Read(lenBuf, got, 4 - got);
+                    if (r <= 0) return;
+                    got += r;
+                }
+                int len = BitConverter.ToInt32(lenBuf, 0);
+                if (len <= 0 || len > 1024 * 1024) return;
+                byte[] buf = new byte[len];
+                got = 0;
+                while (got < len)
+                {
+                    int r = input.Read(buf, got, len - got);
+                    if (r <= 0) return;
+                    got += r;
+                }
+                string json = Encoding.UTF8.GetString(buf);
+                string url = null;
+                Match m = Regex.Match(json, "\"url\"\\s*:\\s*\"([^\"]+)\"");
+                if (m.Success) url = m.Groups[1].Value.Replace("\\/", "/");
+                bool ok = false;
+                if (Util.IsUrl(url))
+                {
+                    try
+                    {
+                        using (WebClient wc = new WebClient())
+                        {
+                            wc.Headers[HttpRequestHeader.ContentType] = "application/json";
+                            string reply = wc.UploadString("http://127.0.0.1:8765/add",
+                                "{\"url\":\"" + url.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"}");
+                            ok = reply.Contains("\"ok\":true");
+                        }
+                    }
+                    catch { ok = false; }
+                }
+                byte[] replyBytes = Encoding.UTF8.GetBytes("{\"ok\":" + (ok ? "true" : "false") + "}");
+                output.Write(BitConverter.GetBytes(replyBytes.Length), 0, 4);
+                output.Write(replyBytes, 0, replyBytes.Length);
+                output.Flush();
+            }
+        }
+        catch { }
     }
 
     public MainForm()
@@ -1366,6 +1838,28 @@ class MainForm : Form
             {
                 SaveHistory();
                 tray.ShowBalloonTip(3000, "GeoDownload", "Error: " + it.FileName + " - " + it.Error, ToolTipIcon.Error);
+                // Auto-retry a few times (mirrors are tried again from the first).
+                if (cfg.AutoRetryCount > 0 && it.RetryCount < cfg.AutoRetryCount
+                    && !it.PauseRequested && !it.CancelRequested)
+                {
+                    it.RetryCount++;
+                    DownloadItem retryItem = it;
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        Thread.Sleep(5000);
+                        SafeUi(delegate
+                        {
+                            if (retryItem.Status == "Error"
+                                && !retryItem.PauseRequested && !retryItem.CancelRequested)
+                            {
+                                retryItem.MirrorIndex = 0;
+                                retryItem.Error = "";
+                                retryItem.Status = "Queued";
+                                RefreshList();
+                            }
+                        });
+                    });
+                }
             });
         };
 
@@ -1425,6 +1919,20 @@ class MainForm : Form
         };
         mnuView.DropDownItems.Add(mnuDark);
         mnuView.DropDownItems.Add(mnuBangla);
+        ToolStripMenuItem mnuColumns = new ToolStripMenuItem("Columns");
+        foreach (string colName in ColumnNames)
+        {
+            string captured = colName;
+            ToolStripMenuItem colItem = new ToolStripMenuItem(colName);
+            colItem.Checked = !IsColumnHidden(colName);
+            colItem.Click += delegate
+            {
+                SetColumnHidden(captured, colItem.Checked); // checked = visible, so hide it
+                colItem.Checked = !IsColumnHidden(captured);
+            };
+            mnuColumns.DropDownItems.Add(colItem);
+        }
+        mnuView.DropDownItems.Add(mnuColumns);
         mnuDownloads.DropDownItems.Add("Convert to MP3/MP4 (ffmpeg)", null, delegate { ConvertSelected(); });
         mnuDownloads.DropDownItems.Add("Speed Limit 1 MB/s", null, delegate { cfg.SpeedLimitKB = 1024; cfg.Save(); MessageBox.Show("Speed limit 1 MB/s set.", "GeoDownload"); });
         mnuDownloads.DropDownItems.Add("Leave Bandwidth for Browser (limit 2 MB/s)", null, delegate { cfg.SpeedLimitKB = 2048; cfg.Save(); });
@@ -1448,11 +1956,14 @@ class MainForm : Form
         mnuDownloads.DropDownItems.Add("Hash Check (SHA256)", null, delegate { DownloadItem x=Selected(); if(x!=null && File.Exists(x.FinalPath)){ using(SHA256 h=SHA256.Create()) using(FileStream fs=File.OpenRead(x.FinalPath)){ byte[] b=h.ComputeHash(fs); MessageBox.Show(BitConverter.ToString(b).Replace("-","").ToLower(), "SHA256"); } } });
         mnuDownloads.DropDownItems.Add("Retry Failed", null, delegate { foreach(DownloadItem x in items) if(x.Status=="Error"){x.Status="Queued"; x.Error="";} RefreshList(); });
         mnuDownloads.DropDownItems.Add("Open Download Folder", null, delegate { try{Process.Start(cfg.SaveFolder);}catch{} });
-        mnuDownloads.DropDownItems.Add("Data Usage", null, delegate { long tot=0; foreach(DownloadItem x in items) if(x.Status=="Completed") tot+=Math.Max(0,x.Total); MessageBox.Show("Total downloaded: " + Util.Human(tot), "GeoDownload"); });
+        mnuDownloads.DropDownItems.Add("Data Usage Graph", null, delegate { ShowDataUsage(); });
+        mnuDownloads.DropDownItems.Add("Preview ZIP Contents", null, delegate { ShowZipPreview(); });
+        mnuDownloads.DropDownItems.Add("Site Logins...", null, delegate { ShowSiteLogins(); });
         mnuView.DropDownItems.Add("Speed Graph", null, delegate { ShowSpeedGraph(); });
         mnuHelp = new ToolStripMenuItem("Help");
         mnuHelp.DropDownItems.Add("Tell a Friend", null, delegate { TellAFriend(); });
         mnuHelp.DropDownItems.Add("Check for Updates", null, delegate { CheckForUpdates(cfg.UpdateUrl, true); });
+        mnuHelp.DropDownItems.Add("Generate Native Messaging Host Manifest...", null, delegate { GenerateNativeHostManifest(); });
         mnuHelp.DropDownItems.Add("About GeoDownload", null, delegate
         {
             MessageBox.Show("GeoDownload " + Util.Version + "\nDownload manager - multi-connection, YouTube/Facebook, Site Grabber.",
@@ -1539,14 +2050,15 @@ class MainForm : Form
         list.BorderStyle = BorderStyle.Fixed3D;
         list.Font = new Font("Tahoma", 8.25f);
         list.HeaderStyle = ColumnHeaderStyle.Clickable;
-        list.Columns.Add("File Name", 260);
-        list.Columns.Add("Size", 90);
-        list.Columns.Add("Status", 130);
-        list.Columns.Add("Time Left", 85);
-        list.Columns.Add("Transfer Rate", 110);
-        list.Columns.Add("Progress", 150);
-        list.Columns.Add("Last Try Date", 120);
-        list.Columns.Add("Checksum", 110);
+        for (int ci = 0; ci < ColumnNames.Length; ci++)
+            list.Columns.Add(ColumnNames[ci], ColumnWidths[ci]);
+        ApplyHiddenColumns();
+        list.ColumnClick += delegate(object snd, ColumnClickEventArgs e)
+        {
+            if (sortColumn == e.Column) sortAscending = !sortAscending;
+            else { sortColumn = e.Column; sortAscending = true; }
+            RefreshList();
+        };
         list.DoubleClick += delegate { OpenSelected(false); };
 
         SplitContainer split = new SplitContainer();
@@ -1686,6 +2198,197 @@ class MainForm : Form
             "GeoDownload - Tell a Friend");
     }
 
+
+    // ---- columns chooser (View > Columns, persisted in HiddenColumns) ----
+    bool IsColumnHidden(string name)
+    {
+        foreach (string h in (cfg.HiddenColumns ?? "").Split(','))
+            if (h.Trim() == name) return true;
+        return false;
+    }
+
+    void SetColumnHidden(string name, bool hide)
+    {
+        List<string> hidden = new List<string>();
+        foreach (string h in (cfg.HiddenColumns ?? "").Split(','))
+            if (h.Trim().Length > 0 && h.Trim() != name) hidden.Add(h.Trim());
+        if (hide) hidden.Add(name);
+        cfg.HiddenColumns = string.Join(",", hidden.ToArray());
+        cfg.Save();
+        ApplyHiddenColumns();
+    }
+
+    void ApplyHiddenColumns()
+    {
+        if (list == null) return;
+        for (int i = 0; i < list.Columns.Count && i < ColumnNames.Length; i++)
+            list.Columns[i].Width = IsColumnHidden(ColumnNames[i]) ? 0 : ColumnWidths[i];
+    }
+
+    void ShowSiteLogins()
+    {
+        string host = "";
+        DownloadItem sel = Selected();
+        if (sel != null) try { host = new Uri(sel.Url).Host; } catch { }
+        using (SiteLoginsDialog d = new SiteLoginsDialog(host))
+            d.ShowDialog(this);
+    }
+
+    void ShowZipPreview()
+    {
+        DownloadItem it = Selected();
+        if (it == null) { MessageBox.Show("Select a downloaded ZIP file first.", "GeoDownload"); return; }
+        if (!it.FileName.ToLowerInvariant().EndsWith(".zip") || !File.Exists(it.FinalPath))
+        { MessageBox.Show("Selected file is not a downloaded .zip file.", "GeoDownload"); return; }
+        try
+        {
+            StringBuilder sb = new StringBuilder();
+            int count = 0;
+            using (System.IO.Compression.ZipArchive zip =
+                System.IO.Compression.ZipFile.OpenRead(it.FinalPath))
+            {
+                foreach (System.IO.Compression.ZipArchiveEntry e in zip.Entries)
+                {
+                    sb.AppendLine(e.FullName + "   (" + Util.Human(e.Length) + ")");
+                    count++;
+                    if (count >= 1000) { sb.AppendLine("... (first 1000 entries)"); break; }
+                }
+            }
+            Form f = new Form();
+            f.Text = "ZIP Contents - " + it.FileName;
+            f.Width = 560; f.Height = 420;
+            f.StartPosition = FormStartPosition.CenterParent;
+            TextBox box = new TextBox();
+            box.Multiline = true; box.ReadOnly = true; box.ScrollBars = ScrollBars.Both;
+            box.Dock = DockStyle.Fill; box.Font = new Font("Consolas", 9f);
+            box.Text = count + " file(s) inside:\r\n\r\n" + sb.ToString().Replace("\n", "\r\n");
+            f.Controls.Add(box);
+            f.ShowDialog(this);
+        }
+        catch (Exception ex) { MessageBox.Show("Could not read ZIP: " + ex.Message, "GeoDownload"); }
+    }
+
+    void ShowDataUsage()
+    {
+        Dictionary<string, long> byDay = Util.ReadUsage(true);
+        Dictionary<string, long> byMonth = Util.ReadUsage(false);
+        List<string> dayKeys = new List<string>();
+        List<long> dayVals = new List<long>();
+        for (int i = 13; i >= 0; i--)
+        {
+            DateTime d = DateTime.Today.AddDays(-i);
+            string key = d.ToString("yyyy-MM-dd");
+            long v; byDay.TryGetValue(key, out v);
+            dayKeys.Add(d.ToString("MM-dd"));
+            dayVals.Add(v);
+        }
+        List<string> monthKeys = new List<string>();
+        List<long> monthVals = new List<long>();
+        for (int i = 5; i >= 0; i--)
+        {
+            DateTime d = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1).AddMonths(-i);
+            string key = d.ToString("yyyy-MM");
+            long v; byMonth.TryGetValue(key, out v);
+            monthKeys.Add(key);
+            monthVals.Add(v);
+        }
+        long today = Util.UsageToday();
+        Form f = new Form();
+        f.Text = "Data Usage - GeoDownload";
+        f.Width = 640; f.Height = 440;
+        f.StartPosition = FormStartPosition.CenterParent;
+        Panel pan = new Panel();
+        pan.Dock = DockStyle.Fill; pan.BackColor = Color.White;
+        pan.Paint += delegate(object snd, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.DrawString("Today: " + Util.Human(today)
+                + (cfg.DataLimitMB > 0 ? "   Daily limit: " + cfg.DataLimitMB + " MB" : ""),
+                Font, Brushes.Black, 10, 8);
+            DrawUsageBars(g, "Last 14 days", dayKeys, dayVals, 10, 36, pan.Width - 20, 160);
+            DrawUsageBars(g, "Last 6 months", monthKeys, monthVals, 10, 226, pan.Width - 20, 160);
+        };
+        f.Controls.Add(pan);
+        f.ShowDialog(this);
+    }
+
+    void DrawUsageBars(Graphics g, string title, List<string> keys, List<long> vals,
+        int x, int y, int width, int height)
+    {
+        g.DrawString(title, Font, Brushes.Black, x, y);
+        long max = 1;
+        foreach (long v in vals) if (v > max) max = v;
+        int chartTop = y + 22;
+        int chartH = height - 48;
+        int n = Math.Max(1, keys.Count);
+        int barW = Math.Max(6, width / n - 6);
+        for (int i = 0; i < keys.Count; i++)
+        {
+            int bx = x + i * (width / n) + 3;
+            int bh = (int)(chartH * vals[i] / max);
+            if (vals[i] > 0 && bh < 2) bh = 2;
+            g.FillRectangle(Brushes.SteelBlue, bx, chartTop + chartH - bh, barW, bh);
+            g.DrawRectangle(Pens.Gray, bx, chartTop + chartH - bh, barW, bh);
+            g.DrawString(keys[i], Font, Brushes.Gray, bx, chartTop + chartH + 4);
+            if (vals[i] > 0)
+                g.DrawString(Util.Human(vals[i]), Font, Brushes.Black, bx, chartTop + chartH - bh - 16);
+        }
+        g.DrawLine(Pens.Gray, x, chartTop + chartH, x + width, chartTop + chartH);
+    }
+
+    void GenerateNativeHostManifest()
+    {
+        using (SaveFileDialog d = new SaveFileDialog())
+        {
+            d.Filter = "JSON manifest|*.json";
+            d.FileName = "com.geodownload.host.json";
+            if (d.ShowDialog(this) != DialogResult.OK) return;
+            string exe = Application.ExecutablePath.Replace("\\", "\\\\");
+            string json = "{\r\n"
+                + "  \"name\": \"com.geodownload.host\",\r\n"
+                + "  \"description\": \"GeoDownload Native Messaging host\",\r\n"
+                + "  \"path\": \"" + exe + "\",\r\n"
+                + "  \"type\": \"stdio\",\r\n"
+                + "  \"allowed_origins\": [\"chrome-extension://REPLACE_WITH_EXTENSION_ID/\"]\r\n"
+                + "}\r\n";
+            try { File.WriteAllText(d.FileName, json); }
+            catch (Exception ex) { MessageBox.Show(ex.Message, "GeoDownload"); return; }
+            MessageBox.Show(
+                "Manifest saved:\r\n" + d.FileName + "\r\n\r\n"
+                + "1. Open chrome://extensions (or edge://extensions), copy the GeoDownload "
+                + "extension ID and replace REPLACE_WITH_EXTENSION_ID in the file.\r\n"
+                + "2. In regedit create key HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts"
+                + "\\com.geodownload.host (Edge: HKCU\\Software\\Microsoft\\Edge"
+                + "\\NativeMessagingHosts\\com.geodownload.host) and set its (Default) value "
+                + "to the manifest file path.\r\n"
+                + "3. Restart the browser. The host runs GeoDownload.exe --native-host.",
+                "GeoDownload - Native Messaging");
+        }
+    }
+
+    bool DataLimitExceeded()
+    {
+        return cfg.DataLimitMB > 0
+            && Util.UsageToday() >= (long)cfg.DataLimitMB * 1024 * 1024;
+    }
+
+    void DialVpnIfNeeded()
+    {
+        if (string.IsNullOrEmpty(cfg.VpnConnection)) return;
+        string today = DateTime.Today.ToString("yyyy-MM-dd");
+        if (vpnDialedFor == today) return;
+        vpnDialedFor = today;
+        try
+        {
+            ProcessStartInfo psi = new ProcessStartInfo("rasdial.exe",
+                "\"" + cfg.VpnConnection.Replace("\"", "") + "\"");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            Process.Start(psi);
+        }
+        catch { }
+    }
+
     string CategoryLabel(string key)
     {
         if (key == "All") return L("All Downloads", "\u09b8\u09ac \u09a1\u09be\u0989\u09a8\u09b2\u09cb\u09a1");
@@ -1772,16 +2475,22 @@ class MainForm : Form
                 using (WebClient wc = new WebClient())
                 {
                     wc.Headers.Add("User-Agent", "GeoDownload/" + Util.Version);
-                    string latest = wc.DownloadString(url).Trim();
-                    if (latest.Length > 50) latest = latest.Substring(0, 50);
+                    string body = wc.DownloadString(url).Trim();
+                    string latest = body;
+                    // GitHub releases API: {"tag_name":"v3.6", ...}
+                    Match tm = Regex.Match(body, "\"tag_name\"\\s*:\\s*\"v?([^\"]+)\"");
+                    if (tm.Success) latest = tm.Groups[1].Value.Trim();
+                    else if (latest.Length > 50) latest = latest.Substring(0, 50);
+                    if (latest.StartsWith("v") || latest.StartsWith("V")) latest = latest.Substring(1);
                     msg = latest == Util.Version
-                        ? "GeoDownload " + Util.Version + " - latest version-i ache."
-                        : "Current: " + Util.Version + "\nServer-e: " + latest;
+                        ? "GeoDownload " + Util.Version + " is the latest version."
+                        : "Current version: " + Util.Version + "\nLatest version: " + latest
+                          + "\nDownload it from the GitHub Releases page.";
                 }
             }
             catch (Exception ex)
             {
-                msg = "GeoDownload " + Util.Version + "\nUpdate check holo na: " + ex.Message;
+                msg = "GeoDownload " + Util.Version + "\nUpdate check failed: " + ex.Message;
             }
             if (showDialog)
                 MessageBox.Show(msg, "GeoDownload - Check for updates");
@@ -1842,6 +2551,25 @@ class MainForm : Form
     // ---- localhost listener for Chrome extension ----
     void StartListener()
     {
+        // Loopback always (extension). LAN prefix only when PhoneSend is
+        // on; if Windows refuses it (URL ACL), fall back to loopback only.
+        if (cfg.PhoneSend)
+        {
+            try
+            {
+                listener = new HttpListener();
+                // Wildcard covers loopback too; do not also add 127.0.0.1
+                // (http.sys rejects overlapping prefixes).
+                listener.Prefixes.Add("http://+:8765/");
+                listener.Start();
+                listenerRunning = true;
+                Thread t = new Thread(ListenerLoop);
+                t.IsBackground = true;
+                t.Start();
+                return;
+            }
+            catch { try { if (listener != null) listener.Close(); } catch { } }
+        }
         try
         {
             listener = new HttpListener();
@@ -1863,10 +2591,11 @@ class MainForm : Form
 
     void ListenerLoop()
     {
+        HttpListener lst = listener;
         while (listenerRunning)
         {
             HttpListenerContext ctx;
-            try { ctx = listener.GetContext(); }
+            try { ctx = lst.GetContext(); }
             catch { break; }
             try
             {
@@ -1881,7 +2610,32 @@ class MainForm : Form
                 }
                 string reqPath = ctx.Request.Url != null ? ctx.Request.Url.AbsolutePath : "";
                 string reply;
-                if (reqPath == "/settings")
+                bool isLocal = ctx.Request.RemoteEndPoint != null
+                    && System.Net.IPAddress.IsLoopback(ctx.Request.RemoteEndPoint.Address);
+                if (!isLocal && reqPath != "/phone")
+                {
+                    // LAN clients may only use /phone (with pairing code).
+                    ctx.Response.StatusCode = 403;
+                    reply = "{\"ok\":false,\"error\":\"forbidden\"}";
+                }
+                else if (reqPath == "/phone")
+                {
+                    string code = ctx.Request.QueryString["code"];
+                    string phoneUrl = ctx.Request.QueryString["url"];
+                    if (cfg.PhoneSend && !string.IsNullOrEmpty(cfg.PhoneCode)
+                        && code == cfg.PhoneCode && Util.IsUrl(phoneUrl))
+                    {
+                        string u = phoneUrl.Trim();
+                        SafeUi(delegate { AddUrl(u, true, false); Show(); WindowState = FormWindowState.Normal; });
+                        reply = "{\"ok\":true}";
+                    }
+                    else
+                    {
+                        ctx.Response.StatusCode = 403;
+                        reply = "{\"ok\":false,\"error\":\"phone send off or wrong code\"}";
+                    }
+                }
+                else if (reqPath == "/settings")
                 {
                     reply = "{\"ok\":true,\"version\":\"" + Util.Version
                         + "\",\"autoCatchExtensions\":" + JsonArray(cfg.AutoCatchExtensions)
@@ -1963,7 +2717,7 @@ class MainForm : Form
     {
         List<string> urls = new List<string>();
         if (string.IsNullOrEmpty(body)) return urls;
-        foreach (Match m in Regex.Matches(body, "https?://[^\\s\\\"<>]+|ftp://[^\\s\\\"<>]+"))
+        foreach (Match m in Regex.Matches(body, "https?://[^\\s\\\"<>]+|ftp://[^\\s\\\"<>]+|mms://[^\\s\\\"<>]+"))
         {
             string u = m.Value.TrimEnd('.', ',', ')', ']', ';').Replace("\\/", "/");
             if (Util.IsUrl(u) && !urls.Contains(u)) urls.Add(u);
@@ -2013,13 +2767,26 @@ class MainForm : Form
     public void AddUrl(string url, bool startNow, bool askFolder, string queue)
     { AddUrl(url, startNow, askFolder, queue, null); }
 
+    public void AddUrlToFolder(string url, string folder)
+    {
+        string oldFolder = cfg.SaveFolder;
+        bool oldCategories = cfg.UseCategories;
+        cfg.SaveFolder = folder;
+        cfg.UseCategories = false; // exact folder from --folder
+        try { AddUrl(url, true, false); }
+        finally { cfg.SaveFolder = oldFolder; cfg.UseCategories = oldCategories; }
+    }
+
     public void AddUrl(string url, bool startNow, bool askFolder, string queue, string quality)
     {
+        bool wasMms;
+        url = Util.NormalizeMms((url ?? "").Trim(), out wasMms);
         string folder = cfg.SaveFolder;
         string name = Util.FileNameFromUrl(url);
         if (cfg.UseCategories) folder = Path.Combine(folder, Util.CategoryFolder(name));
         DownloadItem it = new DownloadItem();
         it.Url = url.Trim();
+        it.WasMms = wasMms;
         it.FileName = name;
         it.SaveFolder = folder;
         if (it.Url.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase) || it.Url.ToLower().EndsWith(".torrent"))
@@ -2051,9 +2818,19 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
         {
             if (d.ShowDialog(this) != DialogResult.OK) return;
             string u = d.UrlBox.Text.Trim();
-            if (!Util.IsUrl(u)) { MessageBox.Show("Valid http/https URL dao."); return; }
+            if (!Util.IsUrl(u)) { MessageBox.Show("Please enter a valid http/https/ftp/mms URL."); return; }
+            bool wasMms;
+            u = Util.NormalizeMms(u, out wasMms);
             DownloadItem it = new DownloadItem();
             it.Url = u;
+            it.WasMms = wasMms;
+            foreach (string m in d.MirrorsBox.Text.Split(','))
+            {
+                string mu = m.Trim();
+                bool mirrorMms;
+                mu = Util.NormalizeMms(mu, out mirrorMms);
+                if (Util.IsUrl(mu) && mu != u && !it.Mirrors.Contains(mu)) it.Mirrors.Add(mu);
+            }
             it.FileName = string.IsNullOrEmpty(d.NameBox.Text.Trim()) ? Util.FileNameFromUrl(u) : d.NameBox.Text.Trim();
             string folder = d.FolderBox.Text.Trim();
             if (cfg.UseCategories && folder == cfg.SaveFolder)
@@ -2071,9 +2848,37 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
             finishActionDone = false;
             it.Status = d.StartNowBox.Checked ? "Queued" : "Paused";
             if (cfg.SchedulerEnabled && d.StartNowBox.Checked && !SchedulerDue()) it.Status = "Scheduled";
-    try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.GetExtension(it.FileName); int n=1; while(File.Exists(Path.Combine(it.SaveFolder,it.FileName))){ it.FileName=baseName+" ("+n+")"+extn; n++; } } catch { }
-        foreach (DownloadItem ex in items) if (ex.Url == it.Url && ex.Status != "Completed") { ex.PauseRequested=false; ex.CancelRequested=false; ex.Status="Queued"; RefreshList(); if (!suppressDuplicateMsg) MessageBox.Show("Same link resume hoyeche.", "GeoDownload"); return; }
-        items.Add(it);
+            foreach (DownloadItem ex in items)
+                if (ex.Url == it.Url && ex.Status != "Completed")
+                {
+                    ex.PauseRequested = false; ex.CancelRequested = false; ex.Status = "Queued";
+                    RefreshList();
+                    if (!suppressDuplicateMsg) MessageBox.Show("Same link resumed.", "GeoDownload");
+                    return;
+                }
+            // Never overwrite without asking: Yes = rename (1) [default],
+            // No = overwrite, Cancel = do not add.
+            if (File.Exists(it.FinalPath))
+            {
+                string baseName = Path.GetFileNameWithoutExtension(it.FileName);
+                string extn = Path.GetExtension(it.FileName);
+                string renamed = it.FileName;
+                int n = 1;
+                while (File.Exists(Path.Combine(it.SaveFolder, renamed)))
+                { renamed = baseName + " (" + n + ")" + extn; n++; }
+                DialogResult choice = MessageBox.Show(
+                    "A file with this name already exists:\r\n" + it.FinalPath + "\r\n\r\n"
+                    + "Yes = Save as \"" + renamed + "\" (recommended)\r\n"
+                    + "No = Overwrite the existing file\r\n"
+                    + "Cancel = Do not add this download",
+                    "GeoDownload - File exists",
+                    MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button1);
+                if (choice == DialogResult.Cancel) return;
+                if (choice == DialogResult.Yes) it.FileName = renamed;
+                // No: keep the name; the finished download replaces the file.
+            }
+            items.Add(it);
             SaveHistory();
             RefreshList();
         }
@@ -2102,6 +2907,8 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
         {
             it.CancelRequested = false;
             it.PauseRequested = false;
+            it.RetryCount = 0;
+            it.MirrorIndex = 0;
             it.Status = "Queued";
         }
         RefreshList();
@@ -2128,6 +2935,7 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
         it.PauseRequested = true;
         if (it.IsYtDlp) engine.StopYtDlp(it);
         items.Remove(it);
+        it.TempFolder = cfg.TempFolder ?? "";
         ThreadPool.QueueUserWorkItem(delegate { Thread.Sleep(800); engine.DeleteParts(it); });
         SaveHistory();
         RefreshList();
@@ -2178,8 +2986,18 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
             cfg.ShowSettings = d.ShowSettingsBox.Checked;
             cfg.Language = d.LanguageBox.SelectedItem.ToString();
             cfg.UpdateUrl = d.UpdateUrlBox.Text.Trim();
+            cfg.TempFolder = d.TempFolderBox.Text.Trim();
+            cfg.KeepServerDate = d.KeepServerDateBox.Checked;
+            cfg.DataLimitMB = (int)d.DataLimitBox.Value;
+            cfg.AutoRetryCount = (int)d.AutoRetryBox.Value;
+            cfg.VpnConnection = d.VpnBox.Text.Trim();
+            bool phoneChanged = cfg.PhoneSend != d.PhoneSendBox.Checked
+                || cfg.PhoneCode != d.PhoneCodeBox.Text.Trim();
+            cfg.PhoneSend = d.PhoneSendBox.Checked;
+            cfg.PhoneCode = d.PhoneCodeBox.Text.Trim();
             finishActionDone = false;
             cfg.Save();
+            if (phoneChanged) { StopListener(); StartListener(); }
             ApplyTheme();
             ApplyToolbar();
             ApplyLanguage();
@@ -2232,19 +3050,42 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
     }
     void Tick()
     {
-        // scheduler release
+        // scheduler release (dial VPN first when configured)
         if (cfg.SchedulerEnabled && SchedulerDue())
+        {
+            bool anyScheduled = false;
+            foreach (DownloadItem it in items)
+                if (it.Status == "Scheduled") anyScheduled = true;
+            if (anyScheduled) DialVpnIfNeeded();
             foreach (DownloadItem it in items)
                 if (it.Status == "Scheduled") it.Status = "Queued";
+        }
+
+        // daily data limit: pause everything, start nothing new
+        bool limitHit = DataLimitExceeded();
+        if (limitHit)
+        {
+            foreach (DownloadItem it in items)
+                if (it.Status == "Downloading") { it.PauseRequested = true; if (it.IsYtDlp) engine.StopYtDlp(it); }
+            string today = DateTime.Today.ToString("yyyy-MM-dd");
+            if (dataLimitNotifiedFor != today)
+            {
+                dataLimitNotifiedFor = today;
+                tray.ShowBalloonTip(4000, "GeoDownload",
+                    "Daily data limit reached (" + cfg.DataLimitMB + " MB). Downloads paused.",
+                    ToolTipIcon.Warning);
+            }
+        }
 
         // queue
         int active = 0;
         foreach (DownloadItem it in items) if (it.Status == "Downloading" || it.Status == "Pausing") active++;
-        foreach (DownloadItem it in items)
-        {
-            if (active >= cfg.MaxConcurrent) break;
-            if (it.Status == "Queued") { engine.Start(it); active++; }
-        }
+        if (!limitHit)
+            foreach (DownloadItem it in items)
+            {
+                if (active >= cfg.MaxConcurrent) break;
+                if (it.Status == "Queued") { engine.Start(it); active++; }
+            }
 
         // speed calc
         foreach (DownloadItem it in items)
@@ -2317,6 +3158,22 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
                 && it.Url.ToLowerInvariant().IndexOf(q) < 0
                 && it.Status.ToLowerInvariant().IndexOf(q) < 0) continue;
             visible.Add(it);
+        }
+        if (sortColumn >= 0)
+        {
+            int col = sortColumn;
+            bool asc = sortAscending;
+            visible.Sort(delegate(DownloadItem a, DownloadItem b)
+            {
+                int cmp;
+                if (col == 1) cmp = a.Total.CompareTo(b.Total);
+                else if (col == 2) cmp = string.Compare(a.Status, b.Status, true);
+                else if (col == 4) cmp = a.SpeedBps.CompareTo(b.SpeedBps);
+                else if (col == 5) cmp = a.Percent.CompareTo(b.Percent);
+                else if (col == 6) cmp = a.LastTry.CompareTo(b.LastTry);
+                else cmp = string.Compare(a.FileName, b.FileName, true);
+                return asc ? cmp : -cmp;
+            });
         }
         list.BeginUpdate();
         while (list.Items.Count < visible.Count)
@@ -2747,7 +3604,8 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
                     it.Url, it.FileName, it.SaveFolder, it.Total.ToString(),
                     it.Downloaded.ToString(), status, it.Added.ToString("yyyy-MM-dd HH:mm"),
                     it.IsYtDlp ? "1" : "0", it.YtFormat, it.Queue, it.Checksum, it.ChecksumResult,
-                    it.LastTry == DateTime.MinValue ? "" : it.LastTry.ToString("yyyy-MM-dd HH:mm")
+                    it.LastTry == DateTime.MinValue ? "" : it.LastTry.ToString("yyyy-MM-dd HH:mm"),
+                    string.Join("|", it.Mirrors.ToArray())
                 }));
             }
             File.WriteAllLines(HistoryPath, lines.ToArray());
@@ -2777,13 +3635,14 @@ try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.G
                 DateTime dt;
                 if (p.Length > 6 && DateTime.TryParse(p[6], out dt)) it.Added = dt;
                 if (p.Length > 12 && DateTime.TryParse(p[12], out dt)) it.LastTry = dt;
+                if (p.Length > 13 && p[13].Length > 0)
+                    foreach (string mu in p[13].Split('|'))
+                        if (Util.IsUrl(mu)) it.Mirrors.Add(mu);
                 if (it.IsYtDlp && it.Status == "Completed") it.YtPercent = 100;
                 if (it.Status == "Downloading") it.Status = "Paused";
                 if (it.Status == "Completed" && File.Exists(it.FinalPath))
                     it.Downloaded = new FileInfo(it.FinalPath).Length;
-        try { string baseName=Path.GetFileNameWithoutExtension(it.FileName), extn=Path.GetExtension(it.FileName); int n=1; while(File.Exists(Path.Combine(it.SaveFolder,it.FileName))){ it.FileName=baseName+" ("+n+")"+extn; n++; } } catch { }
-        foreach (DownloadItem ex in items) if (ex.Url == it.Url && ex.Status != "Completed") { ex.PauseRequested=false; ex.CancelRequested=false; ex.Status="Queued"; RefreshList(); if (!suppressDuplicateMsg) MessageBox.Show("Same link resume hoyeche.", "GeoDownload"); return; }
-        items.Add(it);
+                items.Add(it);
             }
         }
         catch { }
