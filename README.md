@@ -27,12 +27,23 @@ The same extension also works in **Microsoft Edge**: open
 `edge://extensions`, turn on **Developer mode**, click **Load unpacked**,
 and select the same unzipped folder. No separate Edge build is needed.
 
-On videos (Facebook, YouTube and other HTML5 players) a floating
-**Download this video** button appears at the top-right of the video when
-it loads or starts playing. It auto-hides after about 3 seconds idle and
-reappears when you hover the video; click it and pick a quality to send
-the video to GeoDownload. Only the button itself takes clicks — player
-controls underneath stay usable.
+On videos (YouTube, Facebook and other HTML5 players) a floating
+**Download this video** button appears at the top-right corner of the
+video when it loads or starts playing. It auto-hides after about
+3 seconds idle and reappears when you hover the video. Click it to see
+the qualities actually available for that video — the extension asks
+the app, which lists them with yt-dlp (144p up to the highest, plus
+**Audio only (MP3)**); if the app is not running it shows a standard
+144p–2160p ladder instead. Picking one sends the page URL and quality
+to GeoDownload, which downloads with yt-dlp and merges the separate
+video+audio streams with FFmpeg (keep `yt-dlp.exe` and `ffmpeg.exe`
+beside `GeoDownload.exe`). Only the button itself takes clicks —
+player controls underneath stay usable.
+
+Hide the button any time: the **×** hides it on that page, the quality
+menu has **Hide button on this site** / **Hide button everywhere**, and
+the toolbar popup has **Show Download button on videos** plus a
+per-site hide checkbox to bring it back.
 
 Link hotkeys in the browser:
 
