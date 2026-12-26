@@ -235,7 +235,7 @@ class Seg
 
 static class Util
 {
-    public const string Version = "3.6";
+    public const string Version = "3.7";
 
     public static string Human(long bytes)
     {
@@ -654,11 +654,16 @@ class DownloadEngine
             Directory.CreateDirectory(it.SaveFolder);
             string exe = Util.FindYtDlp();
             if (exe == null) throw new Exception("yt-dlp.exe paoa jayni. GeoDownload.exe-r pashe rakho.");
-            string format;
-            if (it.YtFormat == "1080p") format = "bv*[height<=1080]+ba/b[height<=1080]/b";
-            else if (it.YtFormat == "720p") format = "bv*[height<=720]+ba/b[height<=720]/b";
-            else if (it.YtFormat == "480p") format = "bv*[height<=480]+ba/b[height<=480]/b";
-            else format = "bv*+ba/b";
+            string format = "bv*+ba/b";
+            Match qm = Regex.Match(it.YtFormat ?? "", "^(\\d{3,4})p$");
+            if (qm.Success)
+            {
+                string h = qm.Groups[1].Value;
+                // Exact height first, then best at or below it; yt-dlp
+                // merges the separate video+audio streams with FFmpeg.
+                format = "bv*[height=" + h + "]+ba/bv*[height<=" + h + "]+ba"
+                    + "/b[height<=" + h + "]/b";
+            }
             string outTpl = Path.Combine(it.SaveFolder, "%(title).150s.%(ext)s");
             StringBuilder args = new StringBuilder();
             args.Append((it.Url.Contains("list=") || it.Url.Contains("/channel/") || it.Url.Contains("/@")) ? "--yes-playlist --continue --newline --progress " : "--no-playlist --continue --newline --progress ");
@@ -668,6 +673,9 @@ class DownloadEngine
                 args.Append("-x --audio-format mp3 ");
             else
                 args.Append("-f \"").Append(format).Append("\" --merge-output-format mp4 ");
+            string ffmpeg = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ffmpeg.exe");
+            if (File.Exists(ffmpeg))
+                args.Append("--ffmpeg-location \"").Append(ffmpeg).Append("\" ");
             if (Cfg.SpeedLimitKB > 0) args.Append("--limit-rate ").Append(Cfg.SpeedLimitKB).Append("K ");
             args.Append("-o \"").Append(outTpl).Append("\" \"").Append(it.Url).Append("\"");
 
@@ -1502,7 +1510,7 @@ class YtFormatDialog : Form
     public YtFormatDialog()
     {
         Text = "Video Quality - GeoDownload";
-        Width = 360; Height = 314;
+        Width = 360; Height = 560;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false; MinimizeBox = false;
         StartPosition = FormStartPosition.CenterParent;
@@ -1510,12 +1518,12 @@ class YtFormatDialog : Form
         l.Text = "YouTube/Facebook video - quality beche nao:";
         l.Left = 16; l.Top = 14; l.Width = 320;
         Controls.Add(l);
-        string[] opts = new string[] { "Best MP4", "1080p", "720p", "480p", "Audio MP3" };
+        string[] opts = new string[] { "Best MP4", "2160p", "1440p", "1080p", "720p", "480p", "360p", "240p", "144p", "Audio MP3" };
         RadioButton first = null;
         for (int i = 0; i < opts.Length; i++)
         {
             RadioButton rb = new RadioButton();
-            rb.Text = opts[i]; rb.Left = 28; rb.Top = 48 + i * 34; rb.Width = 200;
+            rb.Text = opts[i] == "Audio MP3" ? "Audio only (MP3)" : opts[i]; rb.Left = 28; rb.Top = 48 + i * 34; rb.Width = 220;
             rb.Tag = opts[i];
             if (i == 0) { rb.Checked = true; first = rb; }
             rb.CheckedChanged += delegate(object s, EventArgs e)
@@ -1527,11 +1535,11 @@ class YtFormatDialog : Form
         }
         Label note = new Label();
         note.Text = "Shudhu nijer ba permission ache emon video download koro.";
-        note.Left = 16; note.Top = 224; note.Width = 320;
+        note.Left = 16; note.Top = 398; note.Width = 320;
         Controls.Add(note);
-        Button ok = new Button(); ok.Text = "Download"; ok.Left = 150; ok.Top = 250; ok.Width = 90;
+        Button ok = new Button(); ok.Text = "Download"; ok.Left = 150; ok.Top = 430; ok.Width = 90;
         ok.DialogResult = DialogResult.OK;
-        Button cancel = new Button(); cancel.Text = "Cancel"; cancel.Left = 248; cancel.Top = 250; cancel.Width = 82;
+        Button cancel = new Button(); cancel.Text = "Cancel"; cancel.Left = 248; cancel.Top = 430; cancel.Width = 82;
         cancel.DialogResult = DialogResult.Cancel;
         AcceptButton = ok; CancelButton = cancel;
         Controls.AddRange(new Control[] { ok, cancel });
@@ -2531,10 +2539,13 @@ class MainForm : Form
         if (string.IsNullOrEmpty(q)) return null;
         q = q.Trim().ToLowerInvariant();
         if (q == "best" || q == "best mp4") return "Best MP4";
-        if (q == "1080" || q == "1080p") return "1080p";
-        if (q == "720" || q == "720p") return "720p";
-        if (q == "480" || q == "480p") return "480p";
-        if (q == "audio" || q == "mp3" || q == "audio mp3") return "Audio MP3";
+        if (q == "audio" || q == "mp3" || q == "audio mp3" || q == "audio only") return "Audio MP3";
+        Match m = Regex.Match(q, "^(\\d{3,4})p?$");
+        if (m.Success)
+        {
+            int h = int.Parse(m.Groups[1].Value);
+            if (h >= 100 && h <= 4320) return h + "p";
+        }
         return null;
     }
 
@@ -2635,6 +2646,16 @@ class MainForm : Form
                         reply = "{\"ok\":false,\"error\":\"phone send off or wrong code\"}";
                     }
                 }
+                else if (reqPath == "/formats")
+                {
+                    // yt-dlp format lookup can take seconds; answer on
+                    // its own thread so /add etc. stay responsive.
+                    HttpListenerContext fctx = ctx;
+                    Thread ft = new Thread(delegate() { HandleFormats(fctx); });
+                    ft.IsBackground = true;
+                    ft.Start();
+                    continue;
+                }
                 else if (reqPath == "/settings")
                 {
                     reply = "{\"ok\":true,\"version\":\"" + Util.Version
@@ -2690,6 +2711,117 @@ class MainForm : Form
                 try { ctx.Response.Close(); } catch { }
             }
         }
+    }
+
+    // Cache of yt-dlp format lookups: url -> "unixSeconds|jsonReply"
+    static Dictionary<string, string> formatCache = new Dictionary<string, string>();
+
+    // POST /formats {"url":"..."} -> available heights from yt-dlp -J,
+    // highest first, e.g. {"ok":true,"qualities":[{"value":"1080p",
+    // "label":"1080p"},...],"audio":true}. Extension falls back to a
+    // standard ladder when this fails (app/yt-dlp missing, slow site).
+    void HandleFormats(HttpListenerContext ctx)
+    {
+        string reply = "{\"ok\":false}";
+        try
+        {
+            string url = ctx.Request.QueryString["url"];
+            if (ctx.Request.HasEntityBody)
+                using (StreamReader r = new StreamReader(ctx.Request.InputStream, Encoding.UTF8))
+                {
+                    string body = r.ReadToEnd();
+                    if (string.IsNullOrEmpty(url)) url = ExtractUrl(body);
+                }
+            if (Util.IsUrl(url) && url.IndexOf('"') < 0)
+            {
+                url = url.Trim();
+                long now = DateTime.UtcNow.Ticks / TimeSpan.TicksPerSecond;
+                lock (formatCache)
+                {
+                    string hit;
+                    if (formatCache.TryGetValue(url, out hit))
+                    {
+                        int bar = hit.IndexOf('|');
+                        long at;
+                        if (bar > 0 && long.TryParse(hit.Substring(0, bar), out at)
+                            && now - at < 300)
+                            reply = hit.Substring(bar + 1);
+                    }
+                }
+                if (reply == "{\"ok\":false}")
+                {
+                    string exe = Util.FindYtDlp();
+                    if (exe != null)
+                    {
+                        ProcessStartInfo psi = new ProcessStartInfo(exe,
+                            "--no-playlist --no-warnings -J \"" + url + "\"");
+                        psi.UseShellExecute = false;
+                        psi.CreateNoWindow = true;
+                        psi.RedirectStandardOutput = true;
+                        psi.RedirectStandardError = true;
+                        psi.StandardOutputEncoding = Encoding.UTF8;
+                        Process proc = new Process();
+                        proc.StartInfo = psi;
+                        proc.Start();
+                        Thread errT = new Thread(delegate()
+                        {
+                            try { proc.StandardError.ReadToEnd(); } catch { }
+                        });
+                        errT.IsBackground = true;
+                        errT.Start();
+                        string json = "";
+                        Thread outT = new Thread(delegate()
+                        {
+                            try { json = proc.StandardOutput.ReadToEnd(); } catch { }
+                        });
+                        outT.IsBackground = true;
+                        outT.Start();
+                        if (!proc.WaitForExit(25000))
+                        {
+                            try { proc.Kill(); } catch { }
+                            json = "";
+                        }
+                        else outT.Join(2000);
+                        if (json.Length > 0)
+                        {
+                            List<int> heights = new List<int>();
+                            foreach (Match m in Regex.Matches(json, "\\"height\\"\\s*:\\s*(\\d+)"))
+                            {
+                                int h = int.Parse(m.Groups[1].Value);
+                                if (h >= 100 && h <= 4320 && !heights.Contains(h))
+                                    heights.Add(h);
+                            }
+                            heights.Sort();
+                            heights.Reverse();
+                            bool audio = Regex.IsMatch(json,
+                                "\\"acodec\\"\\s*:\\s*\\"(?!none)");
+                            StringBuilder sb = new StringBuilder();
+                            sb.Append("{\"ok\":true,\"qualities\":[");
+                            for (int i = 0; i < heights.Count; i++)
+                            {
+                                if (i > 0) sb.Append(",");
+                                sb.Append("{\"value\":\"").Append(heights[i])
+                                  .Append("p\",\"label\":\"").Append(heights[i])
+                                  .Append("p\"}");
+                            }
+                            sb.Append("],\"audio\":").Append(audio ? "true" : "false").Append("}");
+                            reply = sb.ToString();
+                            lock (formatCache)
+                            {
+                                if (formatCache.Count > 50) formatCache.Clear();
+                                formatCache[url] = now + "|" + reply;
+                            }
+                        }
+                    }
+                }
+            }
+            byte[] bytes = Encoding.UTF8.GetBytes(reply);
+            ctx.Response.ContentType = "application/json";
+            ctx.Response.ContentLength64 = bytes.Length;
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
+            ctx.Response.Close();
+        }
+        catch { try { ctx.Response.Close(); } catch { } }
     }
 
     string ExtractUrl(string body)
