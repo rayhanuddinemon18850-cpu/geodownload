@@ -3446,7 +3446,7 @@ class MainForm : Form
                         if (json.Length > 0)
                         {
                             List<int> heights = new List<int>();
-                            foreach (Match m in Regex.Matches(json, "\\"height\\"\\s*:\\s*(\\d+)"))
+                            foreach (Match m in Regex.Matches(json, "\"height\"\\s*:\\s*(\\d+)"))
                             {
                                 int h = int.Parse(m.Groups[1].Value);
                                 if (h >= 100 && h <= 4320 && !heights.Contains(h))
@@ -3455,7 +3455,7 @@ class MainForm : Form
                             heights.Sort();
                             heights.Reverse();
                             bool audio = Regex.IsMatch(json,
-                                "\\"acodec\\"\\s*:\\s*\\"(?!none)");
+                                "\"acodec\"\\s*:\\s*\"(?!none)");
                             StringBuilder sb = new StringBuilder();
                             sb.Append("{\"ok\":true,\"qualities\":[");
                             for (int i = 0; i < heights.Count; i++)
